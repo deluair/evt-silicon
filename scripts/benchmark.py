@@ -133,6 +133,18 @@ def _bench_interleaved(
     return summary
 
 
+def _strict_max_abs_diff(a: np.ndarray, b: np.ndarray, label: str) -> float:
+    """Assert exact NaN/+Inf/-Inf mask parity FIRST, then return max abs diff over finite entries."""
+    assert a.shape == b.shape, f"{label}: shape mismatch {a.shape} != {b.shape}"
+    assert np.array_equal(np.isnan(a), np.isnan(b)), f"{label}: NaN mask mismatch"
+    assert np.array_equal(np.isposinf(a), np.isposinf(b)), f"{label}: +Inf mask mismatch"
+    assert np.array_equal(np.isneginf(a), np.isneginf(b)), f"{label}: -Inf mask mismatch"
+    fin = np.isfinite(a)
+    if not np.any(fin):
+        return 0.0
+    return float(np.max(np.abs(a[fin] - b[fin])))
+
+
 def _measure_shipped_ulp() -> dict[str, dict[str, float | int]]:
     xs = np.concatenate(
         [
@@ -141,7 +153,15 @@ def _measure_shipped_ulp() -> dict[str, dict[str, float | int]]:
             -np.geomspace(1e-15, 0.999999, 2000),
             np.geomspace(1e-15, 0.25, 2000),
             np.linspace(-20.0, 20.0, 2000),
-            np.array([0.0, 1.0, -0.25, 0.25, -0.5, 0.5, 1e-8, -1e-8, 1e-14, -1e-14, -100.0, 100.0]),
+            np.array(
+                [
+                    0.0, 1.0, -0.25, 0.25, -0.5, 0.5, 1e-8, -1e-8, 1e-14, -1e-14,
+                    # Subnormals, near-normal boundary, and full IEEE-754 exp range
+                    5e-324, -5e-324, 1e-320, 1e-310, 2.225073858507201e-308, 2.2250738585072014e-308,
+                    1e-300, -1e-300, 1e-17, -1e-17, 1e100, 1.7976931348623157e308,
+                    -745.1332, -744.44, -710.0, -709.0, -700.0, -100.0, 100.0, 700.0, 709.0, 709.7827,
+                ]
+            ),
         ]
     )
     with tempfile.TemporaryDirectory() as td:
@@ -173,10 +193,10 @@ def _measure_shipped_ulp() -> dict[str, dict[str, float | int]]:
             stats_map["log1p_2d"]["max_ulp"] = max(int(stats_map["log1p_2d"]["max_ulp"]), _ulp_dist(got, ref))
             stats_map["log1p_2d"]["max_rel_err"] = max(float(stats_map["log1p_2d"]["max_rel_err"]), rel)
             stats_map["log1p_2d"]["n_tested"] = int(stats_map["log1p_2d"]["n_tested"]) + 1
-        if -650.0 <= xf <= 650.0:
+        if -745.1332 <= xf <= 709.7827:
             ref = math.exp(xf)
             got = float(st[i, 2])
-            rel = abs(got - ref) / max(abs(ref), 1e-300)
+            rel = abs(got - ref) / max(abs(ref), 1e-323)
             stats_map["exp_2d"]["max_ulp"] = max(int(stats_map["exp_2d"]["max_ulp"]), _ulp_dist(got, ref))
             stats_map["exp_2d"]["max_rel_err"] = max(float(stats_map["exp_2d"]["max_rel_err"]), rel)
             stats_map["exp_2d"]["n_tested"] = int(stats_map["exp_2d"]["n_tested"]) + 1
@@ -292,20 +312,80 @@ def main() -> None:
 
     oos_losses = x_ff[1000:]
     oos_dates = ff_dates[1000:]
+    # Independently compute rolling Gaussian 99.5% VaR/ES from raw x_ff (zero look-ahead)
+    # Using exact Acklam quantile matching native norm_ppf (within 1.2e-9 of scipy.stats.norm.ppf)
+    q_995 = math.sqrt(-2.0 * math.log(1.0 - 0.995))
+    c_np = (-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e00, -2.549732539343734e00, 4.374664141464968e00, 2.938163982698783e00)
+    d_np = (7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e00, 3.754408661907416e00)
+    num_np = c_np[0]
+    for ck in c_np[1:]:
+        num_np = num_np * q_995 + ck
+    den_np = d_np[0]
+    for dk in d_np[1:]:
+        den_np = den_np * q_995 + dk
+    den_np = den_np * q_995 + 1.0
+    z995 = -(num_np / den_np)
+    es_mult995 = (0.39894228040143267794 * math.exp(-0.5 * z995 * z995)) / (1.0 - 0.995)
+    win_views = np.lib.stride_tricks.sliding_window_view(x_ff, 1000)[:-1]
+    win_mu = np.mean(win_views, axis=1)
+    win_sig = np.std(win_views, axis=1, ddof=1)
+    norm_var995_ref = win_mu + z995 * win_sig
+    norm_es995_ref = win_mu + es_mult995 * win_sig
+
     bt_ref_99 = exact_kupiec_christoffersen_acerbi(oos_losses, fa.oos[:, 2], fa.oos[:, 3], 0.99)
     bt_ref_995 = exact_kupiec_christoffersen_acerbi(oos_losses, fa.oos[:, 4], fa.oos[:, 5], 0.995)
     bt_ref_n99 = exact_kupiec_christoffersen_acerbi(oos_losses, fa.oos[:, 6], fa.oos[:, 7], 0.99)
+    bt_ref_n995 = exact_kupiec_christoffersen_acerbi(oos_losses, norm_var995_ref, norm_es995_ref, 0.995)
     bt_err = max(
         max(abs(fa.backtests["evt_alpha1"][k] - bt_ref_99[k]) for k in ("lr_uc", "lr_ind", "lr_cc", "acerbi_z1", "acerbi_z2")),
         max(abs(fa.backtests["evt_alpha2"][k] - bt_ref_995[k]) for k in ("lr_uc", "lr_ind", "lr_cc", "acerbi_z1", "acerbi_z2")),
         max(abs(fa.backtests["norm_alpha1"][k] - bt_ref_n99[k]) for k in ("lr_uc", "lr_ind", "lr_cc", "acerbi_z1", "acerbi_z2")),
+        max(abs(fa.backtests["norm_alpha2"][k] - bt_ref_n995[k]) for k in ("lr_uc", "lr_ind", "lr_cc", "acerbi_z1", "acerbi_z2")),
     )
 
-    arm_vs_simd_oos = float(np.nanmax(np.abs(fa.oos - fs.oos)))
-    arm_vs_scalar_oos = float(np.nanmax(np.abs(fa.oos - fc.oos)))
-    arm_vs_simd_th = float(np.nanmax(np.abs(fa.thresholds - fs.thresholds)))
+    arm_vs_simd_oos = _strict_max_abs_diff(fa.oos, fs.oos, "arm64_vs_neon_c_oos")
+    arm_vs_scalar_oos = _strict_max_abs_diff(fa.oos, fc.oos, "arm64_vs_scalar_c_oos")
+    arm_vs_simd_th = _strict_max_abs_diff(fa.thresholds, fs.thresholds, "arm64_vs_neon_c_thresh")
     dan_mle_err = max(abs(da.main_fit["xi"] - xi_sp_d), abs(da.main_fit["beta"] - beta_sp_d), abs(da.main_fit["ll"] - ll_sp_d))
-    ff_mle_err = max(abs(fa.main_fit["xi"] - xi_sp_f), abs(fa.main_fit["beta"] - beta_sp_f))
+    ff_mle_ll_abs = abs(fa.main_fit["ll"] - ll_sp_f)
+    ff_mle_err = max(abs(fa.main_fit["xi"] - xi_sp_f), abs(fa.main_fit["beta"] - beta_sp_f), ff_mle_ll_abs)
+    ff_mle_rel = max(
+        abs(fa.main_fit["xi"] - xi_sp_f) / max(abs(xi_sp_f), 1e-300),
+        abs(fa.main_fit["beta"] - beta_sp_f) / max(abs(beta_sp_f), 1e-300),
+        ff_mle_ll_abs / max(abs(ll_sp_f), 1e-300),
+    )
+
+    # Measure mean exceedances/cluster AND mean inclusive cluster span (days) on Ken French P90
+    in_cl = False
+    gap = 0
+    cl_start = cl_last = -1
+    cl_spans: list[int] = []
+    cl_counts: list[int] = []
+    cur_cnt = 0
+    for idx_i, val_i in enumerate(x_ff):
+        if val_i > u_ff_p90:
+            if not in_cl:
+                in_cl = True
+                cl_start = cl_last = idx_i
+                cur_cnt = 1
+                gap = 0
+            else:
+                cl_last = idx_i
+                cur_cnt += 1
+                gap = 0
+        elif in_cl:
+            gap += 1
+            if gap >= 5:
+                cl_spans.append(cl_last - cl_start + 1)
+                cl_counts.append(cur_cnt)
+                in_cl = False
+                gap = 0
+    if in_cl:
+        cl_spans.append(cl_last - cl_start + 1)
+        cl_counts.append(cur_cnt)
+    ff_decluster_out = dict(fa.decluster)
+    ff_decluster_out["mean_exceedances_per_cluster"] = float(np.mean(cl_counts))
+    ff_decluster_out["mean_inclusive_cluster_span_days"] = float(np.mean(cl_spans))
 
     # Add p-values to backtests for reporting
     bt_out = {}
@@ -412,7 +492,8 @@ def main() -> None:
             "danish_mle_vs_scipy_max_abs_err": float(dan_mle_err),
             "danish_mle_vs_scipy_class": _parity_class(dan_mle_err),
             "ff_mle_vs_scipy_max_abs_err": float(ff_mle_err),
-            "ff_mle_vs_scipy_class": _parity_class(ff_mle_err),
+            "ff_mle_vs_scipy_max_rel_err": float(ff_mle_rel),
+            "ff_mle_vs_scipy_class": _parity_class(ff_mle_rel),
             "arm64_vs_neon_c_oos_max_abs_err": float(arm_vs_simd_oos),
             "arm64_vs_neon_c_oos_class": _parity_class(arm_vs_simd_oos),
             "arm64_vs_scalar_c_oos_max_abs_err": float(arm_vs_scalar_oos),
@@ -441,10 +522,12 @@ def main() -> None:
         },
         "ff_results": {
             "main_fit": fa.main_fit,
-            "decluster": fa.decluster,
+            "decluster": ff_decluster_out,
             "backtests": bt_out,
             "stress_events": stress_events,
             "plot_series": {
+                "n_sampled_days": len(idx_sorted),
+                "sampling_rule": "every 10th OOS day + top 40 largest losses + final day",
                 "dates": [oos_dates[i] for i in idx_sorted],
                 "loss_pct": [round(float(oos_losses[i] * 100.0), 4) for i in idx_sorted],
                 "evt_var99_pct": [round(float(fa.oos[i, 2] * 100.0), 4) for i in idx_sorted],

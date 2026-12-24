@@ -35,27 +35,23 @@ def analytical_gpd_eval(y: np.ndarray, xi: float, beta: float) -> dict[str, floa
     t = xi * z
     if np.any(1.0 + t <= 0.0):
         return {k: (float("-inf") if k == "ll" else float("nan")) for k in ("ll", "g_xi", "g_beta", "h_xx", "h_xb", "h_bb")}
-    small = np.abs(t) < 1e-3
+    small = np.abs(t) < 0.05
     t_safe = np.where(small, 1.0, t)
     lp = np.log1p(t)
     inv1 = 1.0 / (1.0 + t)
     inv2 = inv1 * inv1
 
-    phi1 = np.where(
-        small,
-        1.0 + t * (-0.5 + t * (1.0 / 3.0 + t * (-0.25 + t * (0.2 - t / 6.0)))),
-        lp / t_safe,
-    )
-    phi2 = np.where(
-        small,
-        0.5 + t * (-2.0 / 3.0 + t * (0.75 + t * (-0.8 + t * (5.0 / 6.0 - 6.0 / 7.0 * t)))),
-        (lp - t * inv1) / (t_safe * t_safe),
-    )
-    phi3 = np.where(
-        small,
-        -2.0 / 3.0 + t * (1.5 + t * (-2.4 + t * (10.0 / 3.0 + t * (-30.0 / 7.0 + 5.25 * t)))),
-        (-2.0 * lp + 2.0 * t * inv1 + t * t * inv2) / (t_safe * t_safe * t_safe),
-    )
+    p1 = np.zeros_like(t)
+    p2 = np.zeros_like(t)
+    p3 = np.zeros_like(t)
+    for k in range(11, -1, -1):
+        p1 = p1 * t + ((-1.0) ** k) / (k + 1.0)
+        p2 = p2 * t + ((-1.0) ** k) * (k + 1.0) / (k + 2.0)
+        p3 = p3 * t + ((-1.0) ** (k + 1)) * (k * (k + 3.0) + 2.0) / (k + 3.0)
+
+    phi1 = np.where(small, p1, lp / t_safe)
+    phi2 = np.where(small, p2, (lp - t * inv1) / (t_safe * t_safe))
+    phi3 = np.where(small, p3, (-2.0 * lp + 2.0 * t * inv1 + t * t * inv2) / (t_safe * t_safe * t_safe))
 
     ll = -n * math.log(beta) - float(np.sum(lp + z * phi1))
     g_xi = float(np.sum(z * z * phi2 - z * inv1))
@@ -98,7 +94,10 @@ def scipy_fit_gpd_exact(y: np.ndarray) -> tuple[float, float, float]:
 
 
 def exact_var_es(u: float, p_u: float, xi: float, beta: float, alpha: float) -> tuple[float, float]:
-    L = math.log(p_u / (1.0 - alpha))
+    q_ratio = p_u / (1.0 - alpha)
+    if q_ratio <= 1.0 or not math.isfinite(xi) or not math.isfinite(beta) or beta <= 0.0:
+        return float("nan"), float("nan")
+    L = math.log(q_ratio)
     w = xi * L
     phi = (math.expm1(w) / w) if abs(w) > 1e-10 else (1.0 + 0.5 * w + w * w / 6.0)
     var = u + beta * L * phi
@@ -107,6 +106,69 @@ def exact_var_es(u: float, p_u: float, xi: float, beta: float, alpha: float) -> 
     else:
         es = u + ((var - u) + beta) / (1.0 - xi)
     return var, es
+
+
+def exact_var_es_delta_se(
+    y: np.ndarray, u: float, p_u: float, n_total: int, xi: float, beta: float, alpha: float
+) -> dict[str, float]:
+    """Independent analytical observed-information & 3-parameter Delta-method SE oracle."""
+    ev = analytical_gpd_eval(y, xi, beta)
+    J = np.array([[-ev["h_xx"], -ev["h_xb"]], [-ev["h_xb"], -ev["h_bb"]]], dtype=np.float64)
+    cov = np.linalg.inv(J)
+    se_xi = math.sqrt(float(cov[0, 0]))
+    se_beta = math.sqrt(float(cov[1, 1]))
+    cov_xb = float(cov[0, 1])
+
+    q_ratio = p_u / (1.0 - alpha)
+    if q_ratio <= 1.0:
+        return {"se_xi": se_xi, "se_beta": se_beta, "cov_xi_beta": cov_xb, "se_var": float("nan"), "se_es": float("nan")}
+    L = math.log(q_ratio)
+    w = xi * L
+    phi = (math.expm1(w) / w) if abs(w) > 1e-10 else (1.0 + 0.5 * w + w * w / 6.0)
+    dphi = ((w * math.exp(w) - math.expm1(w)) / (w * w)) if abs(w) > 1e-6 else (0.5 + w / 3.0 + w * w / 8.0)
+    vp = p_u * (1.0 - p_u) / n_total
+    dvar_dp = (beta / p_u) * math.exp(w)
+    dvar_db = L * phi
+    dvar_dx = beta * L * L * dphi
+    g_var = np.array([dvar_dx, dvar_db])
+    se_var = math.sqrt(vp * dvar_dp * dvar_dp + float(g_var @ cov @ g_var))
+    if xi >= 1.0:
+        se_es = float("nan")
+    else:
+        var_exc = beta * L * phi
+        inv_1mx = 1.0 / (1.0 - xi)
+        es_exc = (var_exc + beta) * inv_1mx
+        des_dp = dvar_dp * inv_1mx
+        des_db = (dvar_db + 1.0) * inv_1mx
+        des_dx = (dvar_dx + es_exc) * inv_1mx
+        g_es = np.array([des_dx, des_db])
+        se_es = math.sqrt(vp * des_dp * des_dp + float(g_es @ cov @ g_es))
+    return {"se_xi": se_xi, "se_beta": se_beta, "cov_xi_beta": cov_xb, "se_var": se_var, "se_es": se_es}
+
+
+def exact_profile_ll_at_var(y: np.ndarray, u: float, p_u: float, alpha: float, var_val: float) -> float:
+    """Independent SciPy 1D profile log-likelihood max_xi ell(xi, beta(xi; var_val)) at fixed p_u."""
+    q_ratio = p_u / (1.0 - alpha)
+    dv = var_val - u
+    if q_ratio <= 1.0 or dv <= 0.0:
+        return float("-inf")
+    L = math.log(q_ratio)
+    max_y = float(np.max(y))
+    xi_lo = -0.95
+    if dv < max_y and (1.0 - dv / max_y) > 0.0:
+        xi_lo = max(xi_lo, math.log(1.0 - dv / max_y) / L + 1e-7)
+    xi_hi = 3.0
+
+    def neg_prof(xi: float) -> float:
+        w = xi * L
+        phi = (math.expm1(w) / w) if abs(w) > 1e-10 else (1.0 + 0.5 * w + w * w / 6.0)
+        beta = dv / (L * phi)
+        if beta <= 0.0 or 1.0 + xi * max_y / beta <= 0.0:
+            return 1e30
+        return -scipy_gpd_loglik(y, xi, beta)
+
+    res = optimize.minimize_scalar(neg_prof, bounds=(xi_lo, xi_hi), method="bounded", options={"xatol": 1e-12})
+    return -float(res.fun)
 
 
 def exact_kupiec_christoffersen_acerbi(
@@ -138,10 +200,16 @@ def exact_kupiec_christoffersen_acerbi(
     lr_cc = lr_uc + lr_ind
 
     fin_mask = np.isfinite(ess_hat)
-    ratios = np.where((hits_arr == 1) & fin_mask & (ess_hat != 0.0), losses / np.where(fin_mask & (ess_hat != 0.0), ess_hat, 1.0), 0.0)
-    sum_ratio = float(np.sum(ratios))
-    z1 = (1.0 - sum_ratio / X) if X > 0 else float("nan")
-    z2 = 1.0 - sum_ratio / (n * p)
+    pos_fin = fin_mask & (ess_hat > 0.0)
+    bad_hit = (hits_arr == 1) & ((fin_mask & (ess_hat <= 0.0)) | np.isnan(ess_hat) | np.isneginf(ess_hat))
+    if np.any(bad_hit):
+        z1 = float("nan")
+        z2 = float("nan")
+    else:
+        ratios = np.where((hits_arr == 1) & pos_fin, losses / np.where(pos_fin, ess_hat, 1.0), 0.0)
+        sum_ratio = float(np.sum(ratios))
+        z1 = (1.0 - sum_ratio / X) if X > 0 else float("nan")
+        z2 = 1.0 - sum_ratio / (n * p)
     return {
         "hits": float(X),
         "hit_rate": pi,

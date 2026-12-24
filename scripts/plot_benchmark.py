@@ -198,6 +198,7 @@ def main() -> None:
 
     ax_b.set_ylim(0, 19.8)
     ax_b.set_xlim(yrs[0], yrs[-1] + 1.5)
+    n_sampled = ps.get("n_sampled_days", len(ps["dates"]))
     ax_b.set_title(
         f"B. Kenneth French US Market ({w['ff_oos_start_date'][:4]}–{w['ff_oos_end_date'][:4]}): {w['ff_n_oos']:,}-Day Rolling EVT vs Gaussian",
         color=TEXT,
@@ -206,7 +207,11 @@ def main() -> None:
         loc="left",
         pad=8,
     )
-    ax_b.set_xlabel("Trading Year (W = 1,000-day trailing window, zero look-ahead bias)", color=MUTED, fontsize=8.8)
+    ax_b.set_xlabel(
+        f"Trading Year (W = 1,000-day trailing window, 0 look-ahead; plotted: {n_sampled:,} sampled days = 1-in-10 + top 40 losses)",
+        color=MUTED,
+        fontsize=8.2,
+    )
     ax_b.set_ylabel("Daily Loss / Tail Risk (%)", color=MUTED, fontsize=8.8)
     ax_b.legend(loc="upper left", ncol=2, fontsize=7.3, facecolor=BG, edgecolor=GRID, labelcolor=TEXT)
 
@@ -231,16 +236,16 @@ def main() -> None:
         abs(bt["norm_alpha1"]["acerbi_z2"]),
         abs(bt["norm_alpha2"]["acerbi_z2"]),
     ]
-    # Use log scale cleanly on y or two grouped bars — wait: Kupiec/10 is up to 38.7 while ratio is 1.2–3.2 -> log y-axis works great!
     x_pos = np.arange(len(cats))
     bw = 0.36
     b1 = ax_c.bar(x_pos - bw / 2, evt_vals, width=bw, color=CYAN, label="Rolling EVT-GPD (POT)")
     b2 = ax_c.bar(x_pos + bw / 2, norm_vals, width=bw, color=ROSE, alpha=0.85, label="Rolling Gaussian")
+    ax_c.axhline(1.0, color=EMERALD, lw=1.0, ls=":", alpha=0.8)
     ax_c.set_yscale("log")
     ax_c.set_ylim(0.15, 90.0)
     ax_c.set_xticks(x_pos)
     ax_c.set_xticklabels(cats, fontsize=7.6, color=MUTED)
-    ax_c.set_ylabel("Diagnostic Magnitude (log scale; lower = better)", color=MUTED, fontsize=8.5)
+    ax_c.set_ylabel("Log Scale (Ratios: closer to 1.0 = better; LR/|Z2|: lower = better)", color=MUTED, fontsize=8.0)
     ax_c.set_title(
         "C. 100-Year Out-of-Sample Backtest Diagnostics (EVT-GPD vs Gaussian)",
         color=TEXT,
@@ -258,11 +263,11 @@ def main() -> None:
         0.02,
         0.96,
         f"99% Hits: EVT {int(bt['evt_alpha1']['hits'])} ({bt['evt_alpha1']['hit_rate']*100:.2f}%) vs Norm {int(bt['norm_alpha1']['hits'])} ({bt['norm_alpha1']['hit_rate']*100:.2f}%) | Nom 1.00%\n"
-        f"Christoffersen LR_ind (99%): EVT {bt['evt_alpha1']['lr_ind']:.1f} (θ̂={bench['ff_results']['decluster']['extremal_index']:.3f} clustering!)",
+        f"Both fail LR_uc & LR_cc on raw returns (EVT LR_ind={bt['evt_alpha1']['lr_ind']:.1f}, θ̂={bench['ff_results']['decluster']['extremal_index']:.3f})",
         transform=ax_c.transAxes,
         va="top",
         ha="left",
-        fontsize=7.4,
+        fontsize=7.3,
         color=TEXT,
         bbox={"boxstyle": "round,pad=0.3", "facecolor": BG, "edgecolor": GRID, "alpha": 0.9},
     )
@@ -272,11 +277,12 @@ def main() -> None:
     ax_d = fig.add_subplot(gs[1, 1])
     _style_ax(ax_d)
     ff_b = bench["benchmarks"]["ff_100yr_rolling"]
+    scipy_fits = ff_b["scipy_python"].get("n_fits", 25411)
     labels = [
-        f"Raw ARM64+NEON\n({b['total_bytes']/1024:.1f} KB, 0 libc)",
-        "NEON-C (-O3)\n(<arm_neon.h>)",
-        "Scalar-C (-O3)\n(no-vectorize)",
-        "Python SciPy\n(genpareto.fit)",
+        f"Raw ARM64+NEON\n({b['total_bytes']/1024:.1f} KB, 0 libc)\n25,412 fits + full",
+        "NEON-C (-O3)\n(<arm_neon.h>)\n25,412 fits + full",
+        "Scalar-C (-O3)\n(no-vectorize)\n25,412 fits + full",
+        f"Python SciPy\n({scipy_fits:,} fits × 1,\nfits-only, no BT/CI)",
     ]
     meds = [
         ff_b["arm64"]["median_ms"],
@@ -290,13 +296,13 @@ def main() -> None:
     ax_d.set_xscale("log")
     ax_d.set_xlim(50, max(meds) * 42.0)
     ax_d.set_yticks(y_pos)
-    ax_d.set_yticklabels(labels, fontsize=8.2, color=TEXT)
+    ax_d.set_yticklabels(labels, fontsize=7.8, color=TEXT)
     ax_d.invert_yaxis()
-    ax_d.set_xlabel("Median Runtime (ms, log scale; 25,360 rolling fits + 50 thresholds + declustering)", color=MUTED, fontsize=8.3)
+    ax_d.set_xlabel("Median Runtime (ms, log scale; native: 15 interleaved reps; SciPy: 1 rep, fits-only)", color=MUTED, fontsize=8.1)
     ax_d.set_title(
-        f"D. Matched 25,412-Fit Workload Latency ({hw['cpu']}, {ff_b['arm64']['reps']} Interleaved Reps)",
+        f"D. 100-Yr Rolling Latency ({hw['cpu']}: Native Full 25,412-Fit vs SciPy Fits-Only)",
         color=TEXT,
-        fontsize=10.5,
+        fontsize=10.3,
         fontweight="bold",
         loc="left",
         pad=8,

@@ -156,12 +156,18 @@ static inline uint64_t ticks_to_ns(uint64_t ticks, uint64_t freq) {
 }
 
 #if defined(__aarch64__)
-/* Exact Cody-Waite split of ln(2) matching silicon/math_neon.py */
+/* Exact Cody-Waite split of ln(2) + branchless 2^54 subnormal normalization matching silicon/math_neon.py */
 static inline float64x2_t neon_ln_2d(float64x2_t x) {
+    const union { uint64_t u; double d; } min_norm_u = { 0x0010000000000000ULL };
+    uint64x2_t is_sub = vcgtq_f64(vdupq_n_f64(min_norm_u.d), x);
+    float64x2_t x_scaled = vmulq_f64(x, vdupq_n_f64(18014398509481984.0)); /* 2^54 */
+    float64x2_t x_norm = vbslq_f64(is_sub, x_scaled, x);
+    int64x2_t k_adj = vbslq_s64(is_sub, vdupq_n_s64(-54), vdupq_n_s64(0));
+
     const uint64x2_t magic = vdupq_n_u64(0x3FE6A09E667F3BCDULL);
     const uint64x2_t mask = vdupq_n_u64(0x000FFFFFFFFFFFFFULL);
-    uint64x2_t u = vsubq_u64(vreinterpretq_u64_f64(x), magic);
-    int64x2_t k = vshrq_n_s64(vreinterpretq_s64_u64(u), 52);
+    uint64x2_t u = vsubq_u64(vreinterpretq_u64_f64(x_norm), magic);
+    int64x2_t k = vaddq_s64(vshrq_n_s64(vreinterpretq_s64_u64(u), 52), k_adj);
     float64x2_t m = vreinterpretq_f64_u64(vaddq_u64(vandq_u64(u, mask), magic));
 
     const float64x2_t one = vdupq_n_f64(1.0);
@@ -187,7 +193,7 @@ static inline float64x2_t neon_ln_2d(float64x2_t x) {
     return res;
 }
 
-static inline float64x2_t neon_log1p_2d(float64x2_t t) {
+static inline float64x2_t neon_log1p_small_2d(float64x2_t t) {
     const float64x2_t one = vdupq_n_f64(1.0);
     const float64x2_t two = vdupq_n_f64(2.0);
     float64x2_t s = vdivq_f64(t, vaddq_f64(t, two));
@@ -202,17 +208,29 @@ static inline float64x2_t neon_log1p_2d(float64x2_t t) {
     p = vfmaq_f64(vdupq_n_f64(1.0 / 5.0), p, w);
     p = vfmaq_f64(vdupq_n_f64(1.0 / 3.0), p, w);
     p = vfmaq_f64(one, p, w);
-    float64x2_t small_res = vmulq_f64(vaddq_f64(s, s), p);
+    return vmulq_f64(vaddq_f64(s, s), p);
+}
 
+static inline float64x2_t neon_log1p_2d(float64x2_t t) {
+    const float64x2_t one = vdupq_n_f64(1.0);
+    float64x2_t small_res = neon_log1p_small_2d(t);
     float64x2_t gen_arg = vmaxq_f64(vaddq_f64(one, t), vdupq_n_f64(1e-300));
     float64x2_t gen_res = neon_ln_2d(gen_arg);
-    uint64x2_t m_small = vcgeq_f64(vdupq_n_f64(0.25), vabsq_f64(t));
-    return vbslq_f64(m_small, small_res, gen_res);
+    float64x2_t abs_t = vabsq_f64(t);
+    uint64x2_t m_small = vcgeq_f64(vdupq_n_f64(0.25), abs_t);
+    float64x2_t blended = vbslq_f64(m_small, small_res, gen_res);
+    uint64x2_t m_tiny = vcgtq_f64(vdupq_n_f64(1e-16), abs_t);
+    return vbslq_f64(m_tiny, t, blended);
 }
 
 static inline float64x2_t neon_exp_2d(float64x2_t x) {
-    x = vmaxq_f64(x, vdupq_n_f64(-700.0));
-    x = vminq_f64(x, vdupq_n_f64(700.0));
+    const union { uint64_t u; double d; } udf_u = { 0xC0874910D52D3052ULL };
+    const union { uint64_t u; double d; } ovf_u = { 0x40862E42FEFA39EFULL };
+    const float64x2_t v_udf = vdupq_n_f64(udf_u.d);
+    const float64x2_t v_ovf = vdupq_n_f64(ovf_u.d);
+    float64x2_t x_orig = x;
+    x = vmaxq_f64(x, v_udf);
+    x = vminq_f64(x, v_ovf);
     const double inv_ln2 = 1.44269504088896340736;
     const union { uint64_t u; double d; } ln2_hi_u = { 0x3FE62E42FEFA3800ULL };
     const double ln2_lo = 5.497923018708371e-14;
@@ -237,8 +255,18 @@ static inline float64x2_t neon_exp_2d(float64x2_t x) {
     p = vfmaq_f64(vdupq_n_f64(1.0), p, r);
     p = vfmaq_f64(vdupq_n_f64(1.0), p, r);
 
-    int64x2_t pow2k = vshlq_n_s64(vaddq_s64(ki, vdupq_n_s64(1023)), 52);
-    return vmulq_f64(p, vreinterpretq_f64_s64(pow2k));
+    /* Split-k scaling 2^k = 2^(k>>1) * 2^(k - (k>>1)) covers full normal + subnormal range */
+    int64x2_t k1 = vshrq_n_s64(ki, 1);
+    int64x2_t k2 = vsubq_s64(ki, k1);
+    int64x2_t bias = vdupq_n_s64(1023);
+    int64x2_t s1 = vshlq_n_s64(vaddq_s64(k1, bias), 52);
+    int64x2_t s2 = vshlq_n_s64(vaddq_s64(k2, bias), 52);
+    float64x2_t res = vmulq_f64(vmulq_f64(p, vreinterpretq_f64_s64(s1)), vreinterpretq_f64_s64(s2));
+
+    uint64x2_t is_ovf = vcgtq_f64(x_orig, v_ovf);
+    res = vbslq_f64(is_ovf, vdupq_n_f64(INFINITY), res);
+    uint64x2_t is_udf = vcgtq_f64(v_udf, x_orig);
+    return vbslq_f64(is_udf, vdupq_n_f64(0.0), res);
 }
 #endif
 
@@ -363,7 +391,7 @@ static GpdEval gpd_eval_ll_grad_hess(const double *y, size_t n, double xi, doubl
     float64x2_t v_one = vdupq_n_f64(1.0);
     float64x2_t v_two = vdupq_n_f64(2.0);
     float64x2_t v_zero = vdupq_n_f64(0.0);
-    float64x2_t v_thr = vdupq_n_f64(1e-3);
+    float64x2_t v_thr = vdupq_n_f64(0.05);
 
     float64x2_t acc_ll = v_zero, acc_gx = v_zero, acc_gb = v_zero;
     float64x2_t acc_hxx = v_zero, acc_hxb = v_zero, acc_hbb = v_zero;
@@ -386,46 +414,66 @@ static GpdEval gpd_eval_ll_grad_hess(const double *y, size_t n, double xi, doubl
         float64x2_t vinv2 = vmulq_f64(vinv1, vinv1);
         float64x2_t vlp = neon_log1p_2d(vt);
 
-        /* Smooth Taylor polynomials for |t| < 1e-3 */
-        float64x2_t p1 = vdupq_n_f64(-1.0 / 6.0);
-        p1 = vfmaq_f64(vdupq_n_f64(0.2), p1, vt);
-        p1 = vfmaq_f64(vdupq_n_f64(-0.25), p1, vt);
-        p1 = vfmaq_f64(vdupq_n_f64(1.0 / 3.0), p1, vt);
-        p1 = vfmaq_f64(vdupq_n_f64(-0.5), p1, vt);
-        p1 = vfmaq_f64(v_one, p1, vt);
-
-        float64x2_t p2 = vdupq_n_f64(-6.0 / 7.0);
-        p2 = vfmaq_f64(vdupq_n_f64(5.0 / 6.0), p2, vt);
-        p2 = vfmaq_f64(vdupq_n_f64(-0.8), p2, vt);
-        p2 = vfmaq_f64(vdupq_n_f64(0.75), p2, vt);
-        p2 = vfmaq_f64(vdupq_n_f64(-2.0 / 3.0), p2, vt);
-        p2 = vfmaq_f64(vdupq_n_f64(0.5), p2, vt);
-
-        float64x2_t p3 = vdupq_n_f64(5.25);
-        p3 = vfmaq_f64(vdupq_n_f64(-30.0 / 7.0), p3, vt);
-        p3 = vfmaq_f64(vdupq_n_f64(10.0 / 3.0), p3, vt);
-        p3 = vfmaq_f64(vdupq_n_f64(-2.4), p3, vt);
-        p3 = vfmaq_f64(vdupq_n_f64(1.5), p3, vt);
-        p3 = vfmaq_f64(vdupq_n_f64(-2.0 / 3.0), p3, vt);
-
         uint64x2_t m_small = vcgtq_f64(v_thr, vabsq_f64(vt));
         float64x2_t vt_safe = vbslq_f64(m_small, v_one, vt);
         float64x2_t vinv_t = vdivq_f64(v_one, vt_safe);
         float64x2_t vinv_t2 = vmulq_f64(vinv_t, vinv_t);
         float64x2_t vinv_t3 = vmulq_f64(vinv_t2, vinv_t);
 
-        float64x2_t e1 = vmulq_f64(vlp, vinv_t);
+        float64x2_t phi1 = vmulq_f64(vlp, vinv_t);
         float64x2_t t_inv1 = vmulq_f64(vt, vinv1);
-        float64x2_t e2 = vmulq_f64(vsubq_f64(vlp, t_inv1), vinv_t2);
+        float64x2_t phi2 = vmulq_f64(vsubq_f64(vlp, t_inv1), vinv_t2);
         float64x2_t e3_num = vaddq_f64(
             vmulq_f64(v_two, vsubq_f64(t_inv1, vlp)),
             vmulq_f64(vmulq_f64(vt, vt), vinv2)
         );
-        float64x2_t e3 = vmulq_f64(e3_num, vinv_t3);
+        float64x2_t phi3 = vmulq_f64(e3_num, vinv_t3);
 
-        float64x2_t phi1 = vbslq_f64(m_small, p1, e1);
-        float64x2_t phi2 = vbslq_f64(m_small, p2, e2);
-        float64x2_t phi3 = vbslq_f64(m_small, p3, e3);
+        if (vgetq_lane_u64(m_small, 0) | vgetq_lane_u64(m_small, 1)) {
+            /* Degree-11 Taylor polynomials for |t| < 0.05 (max rel error < 2e-13 across phi1/2/3) */
+            float64x2_t p1 = vdupq_n_f64(-1.0 / 12.0);
+            p1 = vfmaq_f64(vdupq_n_f64(1.0 / 11.0), p1, vt);
+            p1 = vfmaq_f64(vdupq_n_f64(-0.1), p1, vt);
+            p1 = vfmaq_f64(vdupq_n_f64(1.0 / 9.0), p1, vt);
+            p1 = vfmaq_f64(vdupq_n_f64(-0.125), p1, vt);
+            p1 = vfmaq_f64(vdupq_n_f64(1.0 / 7.0), p1, vt);
+            p1 = vfmaq_f64(vdupq_n_f64(-1.0 / 6.0), p1, vt);
+            p1 = vfmaq_f64(vdupq_n_f64(0.2), p1, vt);
+            p1 = vfmaq_f64(vdupq_n_f64(-0.25), p1, vt);
+            p1 = vfmaq_f64(vdupq_n_f64(1.0 / 3.0), p1, vt);
+            p1 = vfmaq_f64(vdupq_n_f64(-0.5), p1, vt);
+            p1 = vfmaq_f64(v_one, p1, vt);
+
+            float64x2_t p2 = vdupq_n_f64(-12.0 / 13.0);
+            p2 = vfmaq_f64(vdupq_n_f64(11.0 / 12.0), p2, vt);
+            p2 = vfmaq_f64(vdupq_n_f64(-10.0 / 11.0), p2, vt);
+            p2 = vfmaq_f64(vdupq_n_f64(0.9), p2, vt);
+            p2 = vfmaq_f64(vdupq_n_f64(-8.0 / 9.0), p2, vt);
+            p2 = vfmaq_f64(vdupq_n_f64(0.875), p2, vt);
+            p2 = vfmaq_f64(vdupq_n_f64(-6.0 / 7.0), p2, vt);
+            p2 = vfmaq_f64(vdupq_n_f64(5.0 / 6.0), p2, vt);
+            p2 = vfmaq_f64(vdupq_n_f64(-0.8), p2, vt);
+            p2 = vfmaq_f64(vdupq_n_f64(0.75), p2, vt);
+            p2 = vfmaq_f64(vdupq_n_f64(-2.0 / 3.0), p2, vt);
+            p2 = vfmaq_f64(vdupq_n_f64(0.5), p2, vt);
+
+            float64x2_t p3 = vdupq_n_f64(78.0 / 7.0);
+            p3 = vfmaq_f64(vdupq_n_f64(-132.0 / 13.0), p3, vt);
+            p3 = vfmaq_f64(vdupq_n_f64(55.0 / 6.0), p3, vt);
+            p3 = vfmaq_f64(vdupq_n_f64(-90.0 / 11.0), p3, vt);
+            p3 = vfmaq_f64(vdupq_n_f64(7.2), p3, vt);
+            p3 = vfmaq_f64(vdupq_n_f64(-56.0 / 9.0), p3, vt);
+            p3 = vfmaq_f64(vdupq_n_f64(5.25), p3, vt);
+            p3 = vfmaq_f64(vdupq_n_f64(-30.0 / 7.0), p3, vt);
+            p3 = vfmaq_f64(vdupq_n_f64(10.0 / 3.0), p3, vt);
+            p3 = vfmaq_f64(vdupq_n_f64(-2.4), p3, vt);
+            p3 = vfmaq_f64(vdupq_n_f64(1.5), p3, vt);
+            p3 = vfmaq_f64(vdupq_n_f64(-2.0 / 3.0), p3, vt);
+
+            phi1 = vbslq_f64(m_small, p1, phi1);
+            phi2 = vbslq_f64(m_small, p2, phi2);
+            phi3 = vbslq_f64(m_small, p3, phi3);
+        }
 
         float64x2_t vz2 = vmulq_f64(vz, vz);
         float64x2_t vz_m1 = vsubq_f64(vz, v_one);
@@ -465,10 +513,16 @@ static GpdEval gpd_eval_ll_grad_hess(const double *y, size_t n, double xi, doubl
         double inv2 = inv1 * inv1;
         double lp = log1p(t);
         double phi1, phi2, phi3;
-        if (fabs(t) < 1e-3) {
-            phi1 = 1.0 + t * (-0.5 + t * ((1.0 / 3.0) + t * (-0.25 + t * (0.2 + t * (-1.0 / 6.0)))));
-            phi2 = 0.5 + t * ((-2.0 / 3.0) + t * (0.75 + t * (-0.8 + t * ((5.0 / 6.0) + t * (-6.0 / 7.0)))));
-            phi3 = (-2.0 / 3.0) + t * (1.5 + t * (-2.4 + t * ((10.0 / 3.0) + t * ((-30.0 / 7.0) + t * 5.25))));
+        if (fabs(t) < 0.05) {
+            phi1 = 1.0 + t * (-0.5 + t * ((1.0 / 3.0) + t * (-0.25 + t * (0.2 + t * ((-1.0 / 6.0)
+                + t * ((1.0 / 7.0) + t * (-0.125 + t * ((1.0 / 9.0) + t * (-0.1
+                + t * ((1.0 / 11.0) + t * (-1.0 / 12.0)))))))))));
+            phi2 = 0.5 + t * ((-2.0 / 3.0) + t * (0.75 + t * (-0.8 + t * ((5.0 / 6.0) + t * ((-6.0 / 7.0)
+                + t * (0.875 + t * ((-8.0 / 9.0) + t * (0.9 + t * ((-10.0 / 11.0)
+                + t * ((11.0 / 12.0) + t * (-12.0 / 13.0)))))))))));
+            phi3 = (-2.0 / 3.0) + t * (1.5 + t * (-2.4 + t * ((10.0 / 3.0) + t * ((-30.0 / 7.0)
+                + t * (5.25 + t * ((-56.0 / 9.0) + t * (7.2 + t * ((-90.0 / 11.0)
+                + t * ((55.0 / 6.0) + t * ((-132.0 / 13.0) + t * (78.0 / 7.0)))))))))));
         } else {
             double inv_t = 1.0 / t;
             double inv_t2 = inv_t * inv_t;
@@ -497,7 +551,8 @@ static GpdEval gpd_eval_ll_grad_hess(const double *y, size_t n, double xi, doubl
 static void profile_eval(const double *z, size_t n, double s, double *out_h, double *out_hp, double *out_sl) {
     double sum_sl = 0.0, sum_A = 0.0, sum_B = 0.0;
     double sum_Sp = 0.0, sum_Ap = 0.0;
-    int small_s = (fabs(s) < 1e-4);
+    double abs_s = fabs(s);
+    int small_s = (abs_s < 1e-4);
     size_t i = 0;
 
 #if defined(__aarch64__)
@@ -509,12 +564,26 @@ static void profile_eval(const double *z, size_t n, double s, double *out_h, dou
     float64x2_t acc_Sp = vdupq_n_f64(0.0);
     float64x2_t acc_Ap = vdupq_n_f64(0.0);
 
-    if (!small_s) {
+    /* Exact same 3-regime |s| dispatch as dist/evt_arm64 (100% matched fairness!) */
+    if (small_s) {
         for (; i + 1 < n; i += 2) {
             float64x2_t vz = vld1q_f64(z + i);
             float64x2_t vsz = vmulq_f64(vs, vz);
             float64x2_t vinv1 = vdivq_f64(vone, vaddq_f64(vone, vsz));
-            acc_sl = vaddq_f64(acc_sl, neon_log1p_2d(vsz));
+            float64x2_t vinv2 = vmulq_f64(vinv1, vinv1);
+            acc_sl = vaddq_f64(acc_sl, neon_log1p_small_2d(vsz));
+            acc_A = vaddq_f64(acc_A, vinv1);
+            acc_B = vaddq_f64(acc_B, vinv2);
+            acc_Sp = vfmaq_f64(acc_Sp, vz, vinv1);
+            acc_Ap = vfmsq_f64(acc_Ap, vz, vinv2);
+        }
+    } else if (abs_s <= 0.25) {
+        /* Since 0 < z[i] <= 1, |s*z[i]| <= 0.25 is guaranteed: use small-series only */
+        for (; i + 1 < n; i += 2) {
+            float64x2_t vz = vld1q_f64(z + i);
+            float64x2_t vsz = vmulq_f64(vs, vz);
+            float64x2_t vinv1 = vdivq_f64(vone, vaddq_f64(vone, vsz));
+            acc_sl = vaddq_f64(acc_sl, neon_log1p_small_2d(vsz));
             acc_A = vaddq_f64(acc_A, vinv1);
             acc_B = vfmaq_f64(acc_B, vinv1, vinv1);
         }
@@ -523,12 +592,9 @@ static void profile_eval(const double *z, size_t n, double s, double *out_h, dou
             float64x2_t vz = vld1q_f64(z + i);
             float64x2_t vsz = vmulq_f64(vs, vz);
             float64x2_t vinv1 = vdivq_f64(vone, vaddq_f64(vone, vsz));
-            float64x2_t vinv2 = vmulq_f64(vinv1, vinv1);
             acc_sl = vaddq_f64(acc_sl, neon_log1p_2d(vsz));
             acc_A = vaddq_f64(acc_A, vinv1);
-            acc_B = vaddq_f64(acc_B, vinv2);
-            acc_Sp = vfmaq_f64(acc_Sp, vz, vinv1);
-            acc_Ap = vfmsq_f64(acc_Ap, vz, vinv2);
+            acc_B = vfmaq_f64(acc_B, vinv1, vinv1);
         }
     }
     sum_sl = vaddvq_f64(acc_sl);
@@ -634,6 +700,21 @@ static GpdFit gpd_fit_mle(const double *y, double *z_buf, size_t n, double max_y
     GpdEval ev0 = gpd_eval_ll_grad_hess(y, n, 0.0, y_mean);
     double best_ll = ev0.ll;
 
+#define TRY_GRIMSHAW_CAND(RS, RSL) do { \
+        if ((RSL) > -1.0) { \
+            double _cx = (RSL); \
+            double _cb = (fabs(RS) > 1e-12) ? (max_y * (RSL) / (RS)) : y_mean; \
+            if (_cb > 0.0 && (1.0 + _cx * max_y / _cb) > 0.0) { \
+                GpdEval _evc = gpd_eval_ll_grad_hess(y, n, _cx, _cb); \
+                if (_evc.ll > best_ll) { \
+                    best_ll = _evc.ll; \
+                    best_xi = _cx; \
+                    best_beta = _cb; \
+                } \
+            } \
+        } \
+    } while (0)
+
     if (d0 > 1e-15) {
         double s = 1.0, h = 0.0, hp = 0.0, sl = 0.0;
         profile_eval(z_buf, n, s, &h, &hp, &sl);
@@ -668,19 +749,45 @@ static GpdFit gpd_fit_mle(const double *y, double *z_buf, size_t n, double max_y
                 lo *= 0.25;
             }
         }
-        if (found) {
-            double cand_xi = root_sl;
-            double cand_beta = (fabs(root_s) > 1e-12) ? (max_y * root_sl / root_s) : y_mean;
-            if (cand_beta > 0.0 && (1.0 + cand_xi * max_y / cand_beta) > 0.0) {
-                GpdEval evc = gpd_eval_ll_grad_hess(y, n, cand_xi, cand_beta);
-                if (evc.ll > best_ll) {
-                    best_ll = evc.ll;
-                    best_xi = cand_xi;
-                    best_beta = cand_beta;
+        if (found) TRY_GRIMSHAW_CAND(root_s, root_sl);
+    } else {
+        static const double POS_PROBE[4] = {0.05, 0.25, 1.0, 4.0};
+        for (int p = 0; p < 4; p++) {
+            double sp = POS_PROBE[p], h = 0.0, hp = 0.0, sl = 0.0;
+            profile_eval(z_buf, n, sp, &h, &hp, &sl);
+            if (h > 0.0) {
+                double lo = sp, h_lo = h, hi = sp * 4.0;
+                for (int k = 0; k < 32; k++) {
+                    double h_hi, hp_hi, sl_hi;
+                    profile_eval(z_buf, n, hi, &h_hi, &hp_hi, &sl_hi);
+                    if (h_hi <= 0.0) {
+                        double root_s = 0.0, root_sl = 0.0;
+                        refine_profile_root(z_buf, n, lo, hi, h_lo, h_hi, &root_s, &root_sl);
+                        TRY_GRIMSHAW_CAND(root_s, root_sl);
+                        break;
+                    }
+                    lo = hi;
+                    h_lo = h_hi;
+                    hi *= 4.0;
                 }
+                break;
             }
         }
-    } else if (d0 < -1e-15) {
+    }
+
+    int do_neg_scan = (d0 <= 1e-15);
+    if (!do_neg_scan) {
+        static const double NEG_PROBE[3] = {-0.98, -0.75, -0.25};
+        for (int p = 0; p < 3; p++) {
+            double h = 0.0, hp = 0.0, sl = 0.0;
+            profile_eval(z_buf, n, NEG_PROBE[p], &h, &hp, &sl);
+            if (h <= 0.0) {
+                do_neg_scan = 1;
+                break;
+            }
+        }
+    }
+    if (do_neg_scan) {
         double prev_s = NEG_GRID[23];
         double prev_h = 0.0, prev_hp = 0.0, prev_sl = 0.0;
         profile_eval(z_buf, n, prev_s, &prev_h, &prev_hp, &prev_sl);
@@ -691,24 +798,13 @@ static GpdFit gpd_fit_mle(const double *y, double *z_buf, size_t n, double max_y
             if (h >= 0.0 && prev_h <= 0.0) {
                 double root_s = 0.0, root_sl = 0.0;
                 refine_profile_root(z_buf, n, s, prev_s, h, prev_h, &root_s, &root_sl);
-                if (root_sl > -1.0) {
-                    double cand_xi = root_sl;
-                    double cand_beta = (fabs(root_s) > 1e-12) ? (max_y * root_sl / root_s) : y_mean;
-                    if (cand_beta > 0.0 && (1.0 + cand_xi * max_y / cand_beta) > 0.0) {
-                        GpdEval evc = gpd_eval_ll_grad_hess(y, n, cand_xi, cand_beta);
-                        if (evc.ll > best_ll) {
-                            best_ll = evc.ll;
-                            best_xi = cand_xi;
-                            best_beta = cand_beta;
-                        }
-                    }
-                    break;
-                }
+                TRY_GRIMSHAW_CAND(root_s, root_sl);
             }
             prev_s = s;
             prev_h = h;
         }
     }
+#undef TRY_GRIMSHAW_CAND
 
     double xi = best_xi;
     double beta = best_beta;
@@ -790,7 +886,8 @@ static RiskMetrics compute_var_es_ci(
 ) {
     RiskMetrics rm;
     double q_ratio = p_u / (1.0 - alpha);
-    if (q_ratio <= 0.0 || !is_finite_bits(fit->xi) || !is_finite_bits(fit->beta) || fit->beta <= 0.0) {
+    /* Guard: POT only models the tail above threshold u (alpha > 1 - p_u <=> q_ratio > 1.0) */
+    if (q_ratio <= 1.0 || !is_finite_bits(fit->xi) || !is_finite_bits(fit->beta) || fit->beta <= 0.0) {
         rm.var = NAN;
         rm.se_var = NAN;
         rm.es = NAN;
@@ -1052,9 +1149,25 @@ static void finalize_backtest_summary(
     bt->mean_es = (n_es_fin > 0) ? (sum_es_fin / (double)n_es_fin) : INFINITY;
 }
 
-static int write_all(const char *path, const uint8_t *buf, size_t len) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+static int write_all(const char *path, const uint8_t *buf, size_t len, dev_t in_dev, ino_t in_ino) {
+    /* TOCTOU-safe open: open WITHOUT O_TRUNC, fstat open fd, reject alias, then ftruncate */
+    int fd = open(path, O_WRONLY | O_CREAT, 0644);
     if (fd < 0) return EXIT_OUTPUT_OPEN_OR_ALIAS;
+    struct stat st_out;
+    if (fstat(fd, &st_out) != 0) {
+        close(fd);
+        return EXIT_OUTPUT_OPEN_OR_ALIAS;
+    }
+    if (st_out.st_dev == in_dev && st_out.st_ino == in_ino) {
+        close(fd);
+        return EXIT_OUTPUT_OPEN_OR_ALIAS;
+    }
+    if (S_ISREG(st_out.st_mode)) {
+        if (ftruncate(fd, 0) != 0) {
+            close(fd);
+            return EXIT_OUTPUT_WRITE;
+        }
+    }
     size_t off = 0;
     while (off < len) {
         ssize_t w = write(fd, buf + off, len - off);
@@ -1159,7 +1272,7 @@ int main(int argc, char **argv) {
         uint64_t u64s[4] = {ticks, freq, ns, 0ULL};
         memcpy(out_buf + 32, u64s, sizeof(u64s));
 
-        int rc = write_all(out_path, out_buf, out_bytes);
+        int rc = write_all(out_path, out_buf, out_bytes, st_in.st_dev, st_in.st_ino);
         free(out_buf);
         munmap(map, (size_t)fsize);
         return rc;
@@ -1251,17 +1364,20 @@ int main(int argc, char **argv) {
         return EXIT_INSUFFICIENT_EXCEEDANCES;
     }
     double me_main = sum_y / (double)n_exc_main;
+    double inv_m_main = 1.0 / max_y;
+    double me_s = me_main * inv_m_main;
     double ss_me = 0.0;
     for (size_t i = 0; i < n_exc_main; i++) {
-        double d = y_buf[i] - me_main;
+        double d = y_buf[i] * inv_m_main - me_s;
         ss_me += d * d;
     }
-    double se_me_main = sqrt(ss_me / ((double)n_exc_main * (double)(n_exc_main - 1)));
+    double se_me_main = sqrt(ss_me / ((double)n_exc_main * (double)(n_exc_main - 1))) * max_y;
     double p_u_main = (double)n_exc_main / (double)hdr.n_obs;
 
     GpdEval ev_oracle = gpd_eval_ll_grad_hess(y_buf, n_exc_main, hdr.eval_xi, hdr.eval_beta);
     GpdFit main_fit = gpd_fit_mle(y_buf, z_buf, n_exc_main, max_y, me_main);
-    if (!is_finite_bits(main_fit.xi) || !is_finite_bits(main_fit.beta) || main_fit.beta <= 0.0) {
+    if (!is_finite_bits(main_fit.xi) || !is_finite_bits(main_fit.beta) || main_fit.beta <= 0.0 ||
+        !is_finite_bits(main_fit.ll) || !is_finite_bits(main_fit.grad_norm) || main_fit.grad_norm > 1e-6) {
         free(out_buf);
         free(y_buf);
         free(z_buf);
@@ -1327,17 +1443,19 @@ int main(int argc, char **argv) {
         decl_block[11] = decl_pu;
         if (n_cl >= 5 && cl_max_all > 0.0) {
             GpdFit dfit = gpd_fit_mle(y_buf, z_buf, n_cl, cl_max_all, cl_sum / (double)n_cl);
-            RiskMetrics drm1 = compute_var_es_ci(hdr.u_main, decl_pu, hdr.n_obs, &dfit, hdr.alpha1);
-            RiskMetrics drm2 = compute_var_es_ci(hdr.u_main, decl_pu, hdr.n_obs, &dfit, hdr.alpha2);
-            decl_block[2] = dfit.xi;
-            decl_block[3] = dfit.beta;
-            decl_block[4] = dfit.ll;
-            decl_block[5] = dfit.se_xi;
-            decl_block[6] = dfit.se_beta;
-            decl_block[7] = drm1.var;
-            decl_block[8] = drm1.es;
-            decl_block[9] = drm2.var;
-            decl_block[10] = drm2.es;
+            if (is_finite_bits(dfit.ll) && is_finite_bits(dfit.grad_norm) && dfit.grad_norm <= 1e-6) {
+                RiskMetrics drm1 = compute_var_es_ci(hdr.u_main, decl_pu, hdr.n_obs, &dfit, hdr.alpha1);
+                RiskMetrics drm2 = compute_var_es_ci(hdr.u_main, decl_pu, hdr.n_obs, &dfit, hdr.alpha2);
+                decl_block[2] = dfit.xi;
+                decl_block[3] = dfit.beta;
+                decl_block[4] = dfit.ll;
+                decl_block[5] = dfit.se_xi;
+                decl_block[6] = dfit.se_beta;
+                decl_block[7] = drm1.var;
+                decl_block[8] = drm1.es;
+                decl_block[9] = drm2.var;
+                decl_block[10] = drm2.es;
+            }
         }
     }
 
@@ -1374,38 +1492,44 @@ int main(int argc, char **argv) {
                     sum_k += e;
                 }
                 double me_k = sum_k / (double)n_exc_k;
+                double max_yk = y_buf[n_exc_k - 1];
+                double inv_mk = 1.0 / max_yk;
+                double me_ks = me_k * inv_mk;
                 double ss_k = 0.0;
                 for (j = 0; j < n_exc_k; j++) {
-                    double d = y_buf[j] - me_k;
+                    double d = y_buf[j] * inv_mk - me_ks;
                     ss_k += d * d;
                 }
-                double se_me_k = sqrt(ss_k / ((double)n_exc_k * (double)(n_exc_k - 1)));
-                double max_yk = y_buf[n_exc_k - 1];
-                GpdFit fk = gpd_fit_mle(y_buf, z_buf, n_exc_k, max_yk, me_k);
-                double p_uk = (double)n_exc_k / (double)hdr.n_obs;
-                RiskMetrics rk1 = compute_var_es_ci(u_k, p_uk, hdr.n_obs, &fk, hdr.alpha1);
-                RiskMetrics rk2 = compute_var_es_ci(u_k, p_uk, hdr.n_obs, &fk, hdr.alpha2);
-
-                double bstar = fk.beta - fk.xi * u_k;
-                double se_bstar = NAN;
-                if (is_finite_bits(fk.se_xi) && is_finite_bits(fk.se_beta) && is_finite_bits(fk.cov_xi_beta)) {
-                    double vb = fk.se_beta * fk.se_beta
-                        - 2.0 * u_k * fk.cov_xi_beta
-                        + u_k * u_k * fk.se_xi * fk.se_xi;
-                    se_bstar = (vb >= 0.0) ? sqrt(vb) : NAN;
-                }
+                double se_me_k = sqrt(ss_k / ((double)n_exc_k * (double)(n_exc_k - 1))) * max_yk;
                 rec[2] = me_k;
                 rec[3] = se_me_k;
-                rec[4] = fk.xi;
-                rec[5] = fk.se_xi;
-                rec[6] = fk.beta;
-                rec[7] = fk.se_beta;
-                rec[8] = bstar;
-                rec[9] = se_bstar;
-                rec[10] = rk1.var;
-                rec[11] = rk1.es;
-                rec[12] = rk2.var;
-                rec[13] = rk2.es;
+                GpdFit fk = gpd_fit_mle(y_buf, z_buf, n_exc_k, max_yk, me_k);
+                if (is_finite_bits(fk.ll) && is_finite_bits(fk.grad_norm) && fk.grad_norm <= 1e-6) {
+                    double p_uk = (double)n_exc_k / (double)hdr.n_obs;
+                    RiskMetrics rk1 = compute_var_es_ci(u_k, p_uk, hdr.n_obs, &fk, hdr.alpha1);
+                    RiskMetrics rk2 = compute_var_es_ci(u_k, p_uk, hdr.n_obs, &fk, hdr.alpha2);
+
+                    double bstar = fk.beta - fk.xi * u_k;
+                    double se_bstar = NAN;
+                    if (is_finite_bits(fk.se_xi) && is_finite_bits(fk.se_beta) && is_finite_bits(fk.cov_xi_beta)) {
+                        double vb = fk.se_beta * fk.se_beta
+                            - 2.0 * u_k * fk.cov_xi_beta
+                            + u_k * u_k * fk.se_xi * fk.se_xi;
+                        se_bstar = (vb >= 0.0) ? sqrt(vb) : NAN;
+                    }
+                    rec[4] = fk.xi;
+                    rec[5] = fk.se_xi;
+                    rec[6] = fk.beta;
+                    rec[7] = fk.se_beta;
+                    rec[8] = bstar;
+                    rec[9] = se_bstar;
+                    rec[10] = rk1.var;
+                    rec[11] = rk1.es;
+                    rec[12] = rk2.var;
+                    rec[13] = rk2.es;
+                } else {
+                    for (int jj = 4; jj < (int)THRESH_REC_DOUBLES; jj++) rec[jj] = NAN;
+                }
             } else {
                 for (int j = 2; j < (int)THRESH_REC_DOUBLES; j++) rec[j] = NAN;
             }
@@ -1465,8 +1589,13 @@ int main(int argc, char **argv) {
             RiskMetrics rt1, rt2;
             if (n_exc_t >= 5 && max_yt > 0.0) {
                 ft = gpd_fit_mle(y_buf, z_buf, n_exc_t, max_yt, sum_yt / (double)n_exc_t);
-                rt1 = compute_var_es_ci(u_t, p_ut, W, &ft, hdr.alpha1);
-                rt2 = compute_var_es_ci(u_t, p_ut, W, &ft, hdr.alpha2);
+                if (is_finite_bits(ft.ll) && is_finite_bits(ft.grad_norm) && ft.grad_norm <= 1e-6) {
+                    rt1 = compute_var_es_ci(u_t, p_ut, W, &ft, hdr.alpha1);
+                    rt2 = compute_var_es_ci(u_t, p_ut, W, &ft, hdr.alpha2);
+                } else {
+                    rt1.var = NAN; rt1.es = NAN; rt1.se_var = NAN; rt1.se_es = NAN;
+                    rt2.var = NAN; rt2.es = NAN; rt2.se_var = NAN; rt2.se_es = NAN;
+                }
             } else {
                 ft.xi = 0.0;
                 ft.beta = (n_exc_t > 0) ? (sum_yt / (double)n_exc_t) : 1e-6;
@@ -1485,31 +1614,53 @@ int main(int argc, char **argv) {
             if (ft.xi > max_xi) max_xi = ft.xi;
             if (ft.grad_norm > max_gn) max_gn = ft.grad_norm;
 
-            double sum_w = 0.0, sum_w2 = 0.0;
-            j = 0;
+            /* Overflow-safe scaled & median-shifted NEON Gaussian moments */
+            double lo_w = fabs(win_sorted[0]);
+            double hi_w = fabs(win_sorted[W - 1U]);
+            double scale_w = (lo_w > hi_w) ? lo_w : hi_w;
+            double mu_w = 0.0, sig_w = 0.0;
+            if (scale_w > 0.0) {
+                double inv_sc = 1.0 / scale_w;
+                double c_s = win_sorted[W >> 1] * inv_sc;
+                double sum_d = 0.0, sum_d2 = 0.0;
+                j = 0;
 #if defined(__aarch64__)
-            float64x2_t acc_w = vdupq_n_f64(0.0), acc_w2 = vdupq_n_f64(0.0);
-            for (; j + 1 < W; j += 2) {
-                float64x2_t vw = vld1q_f64(win_sorted + j);
-                acc_w = vaddq_f64(acc_w, vw);
-                acc_w2 = vfmaq_f64(acc_w2, vw, vw);
-            }
-            sum_w = vaddvq_f64(acc_w);
-            sum_w2 = vaddvq_f64(acc_w2);
+                float64x2_t vinv = vdupq_n_f64(inv_sc);
+                float64x2_t vcs = vdupq_n_f64(c_s);
+                float64x2_t acc_d = vdupq_n_f64(0.0), acc_d2 = vdupq_n_f64(0.0);
+                for (; j + 1 < W; j += 2) {
+                    float64x2_t vd = vsubq_f64(vmulq_f64(vld1q_f64(win_sorted + j), vinv), vcs);
+                    acc_d = vaddq_f64(acc_d, vd);
+                    acc_d2 = vfmaq_f64(acc_d2, vd, vd);
+                }
+                sum_d = vaddvq_f64(acc_d);
+                sum_d2 = vaddvq_f64(acc_d2);
 #endif
-            for (; j < W; j++) {
-                double v = win_sorted[j];
-                sum_w += v;
-                sum_w2 += v * v;
+                for (; j < W; j++) {
+                    double d = win_sorted[j] * inv_sc - c_s;
+                    sum_d += d;
+                    sum_d2 += d * d;
+                }
+                double mu_d = sum_d / (double)W;
+                double var_d = (sum_d2 - mu_d * sum_d) / (double)(W - 1U);
+                mu_w = (c_s + mu_d) * scale_w;
+                sig_w = (var_d > 0.0) ? (sqrt(var_d) * scale_w) : 0.0;
             }
-            double mu_w = sum_w / (double)W;
-            double var_w = (sum_w2 - mu_w * sum_w) / (double)(W - 1U);
-            double sig_w = (var_w > 0.0) ? sqrt(var_w) : 0.0;
 
             double n_var1 = mu_w + z1 * sig_w;
             double n_es1 = mu_w + es_mult1 * sig_w;
             double n_var2 = mu_w + z2 * sig_w;
             double n_es2 = mu_w + es_mult2 * sig_w;
+            if (!is_finite_bits(n_var1) || !is_finite_bits(n_es1) ||
+                !is_finite_bits(n_var2) || !is_finite_bits(n_es2)) {
+                free(out_buf);
+                free(y_buf);
+                free(z_buf);
+                free(sorted_all);
+                free(win_sorted);
+                munmap(map, (size_t)fsize);
+                return EXIT_SOLVER_FAIL;
+            }
 
             double L_day = x[W + t];
             double vars[4] = {rt1.var, rt2.var, n_var1, n_var2};
@@ -1529,9 +1680,18 @@ int main(int argc, char **argv) {
                 if (is_finite_bits(ess[b])) {
                     sum_es_fin[b] += ess[b];
                     n_es_fin[b]++;
-                    if (hit && ess[b] != 0.0) sum_ratio[b] += L_day / ess[b];
+                    if (hit) {
+                        if (ess[b] > 0.0) sum_ratio[b] += L_day / ess[b];
+                        else sum_ratio[b] = NAN;
+                    }
                 } else {
-                    bts[b].n_inf_es += 1.0;
+                    uint64_t eb;
+                    memcpy(&eb, &ess[b], sizeof(eb));
+                    if (eb == 0x7FF0000000000000ULL) {
+                        bts[b].n_inf_es += 1.0;
+                    } else if (hit) {
+                        sum_ratio[b] = NAN;
+                    }
                 }
             }
 
@@ -1597,7 +1757,7 @@ int main(int argc, char **argv) {
         memcpy(out_buf + 400 + b * 144, &bts[b], sizeof(BacktestSummary));
     }
 
-    int rc = write_all(out_path, out_buf, out_bytes);
+    int rc = write_all(out_path, out_buf, out_bytes, st_in.st_dev, st_in.st_ino);
     free(out_buf);
     free(y_buf);
     free(z_buf);

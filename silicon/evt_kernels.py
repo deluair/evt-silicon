@@ -427,30 +427,31 @@ def emit_gpd_eval_subroutine(asm: Arm64Asm) -> None:
     """Emit NEON .2d vectorized `_gpd_eval_ll_grad_hess(x0=y, x1=n, d0=xi, d1=beta, x2=out_eval)`.
 
     Writes 6 doubles at [x2]: ll, g_xi, g_beta, h_xx, h_xb, h_bb.
-    Uses branch-free NEON `.2d` log1p + smooth Taylor limit for |t| < 1e-3 + strict
-    finite upper-endpoint guard (1 + t <= 0 -> ll = -Inf, grad/hess = NaN).
+    Uses branch-free NEON `.2d` log1p + degree-11 Horner Taylor limit for |t| < 0.05
+    (max relative error < 2e-13 across phi1/phi2/phi3 over the full t > -1 domain) +
+    strict finite upper-endpoint guard (1 + t <= 0 -> ll = -Inf, grad/hess = NaN).
     Preserves x19..x28, d8..d15.
     """
     c_ninf = asm.add_u64_const("_ge_ninf", 0xFFF0000000000000)
     c_nan = asm.add_u64_const("_ge_nan", 0x7FF8000000000000)
     v_one = asm.add_f64x2_const("_ge_one", 1.0)
     v_two = asm.add_f64x2_const("_ge_two", 2.0)
-    v_thr = asm.add_f64x2_const("_ge_thr", 1e-3)
+    v_thr = asm.add_f64x2_const("_ge_thr", 0.05)
     v_zero = asm.add_f64x2_const("_ge_zero", 0.0)
     v_odd_mask = asm.add_f64x2_const("_ge_odd_mask", 1.0, 0.0)
 
-    # Taylor polynomial constants for phi1, phi2, phi3 (|t| < 1e-3)
+    # Degree-11 Taylor polynomial constants for phi1, phi2, phi3 (|t| < 0.05), highest power first
     p1_c = [
-        asm.add_f64x2_const(f"_ge_p1_{i}", v)
-        for i, v in enumerate((-1.0 / 6.0, 0.2, -0.25, 1.0 / 3.0, -0.5, 1.0))
+        asm.add_f64x2_const(f"_ge_p1_{k}", ((-1.0) ** k) / (k + 1.0))
+        for k in range(11, -1, -1)
     ]
     p2_c = [
-        asm.add_f64x2_const(f"_ge_p2_{i}", v)
-        for i, v in enumerate((-6.0 / 7.0, 5.0 / 6.0, -0.8, 0.75, -2.0 / 3.0, 0.5))
+        asm.add_f64x2_const(f"_ge_p2_{k}", ((-1.0) ** k) * (k + 1.0) / (k + 2.0))
+        for k in range(11, -1, -1)
     ]
     p3_c = [
-        asm.add_f64x2_const(f"_ge_p3_{i}", v)
-        for i, v in enumerate((5.25, -30.0 / 7.0, 10.0 / 3.0, -2.4, 1.5, -2.0 / 3.0))
+        asm.add_f64x2_const(f"_ge_p3_{k}", ((-1.0) ** (k + 1)) * (k * (k + 3.0) + 2.0) / (k + 3.0))
+        for k in range(11, -1, -1)
     ]
 
     asm.label("_gpd_eval_ll_grad_hess")
@@ -472,7 +473,7 @@ def emit_gpd_eval_subroutine(asm: Arm64Asm) -> None:
 
     # Setup scalar/NEON constants in v22..v31 (preserved across _log1p_2d!)
     # v16..v21 = accumulators (ll, gx, gb, hxx, hxb, hbb)
-    # v22 = inv_b, v23 = xi, v24 = 1+xi, v25 = 1.0, v26 = 2.0, v27 = 1e-3, v28 = beta (lane 0)
+    # v22 = inv_b, v23 = xi, v24 = 1+xi, v25 = 1.0, v26 = 2.0, v27 = 0.05, v28 = beta (lane 0)
     asm.fmov_d(28, 1)  # d28 = beta
     asm.ldr_q_lit(25, v_one)
     asm.fdiv_d(22, 25, 1)  # d22 = 1 / beta
@@ -493,7 +494,6 @@ def emit_gpd_eval_subroutine(asm: Arm64Asm) -> None:
     # x12 = in_odd_iter (0 during pairs, 1 during odd tail), x13 = n, x14 = out_eval_ptr
     asm.mov(9, 0)
     asm.lsr_imm(10, 1, 1)
-    asm.and_reg(11, 1, 1)  # placeholder -> mask with 1 below
     asm.movz(12, 1)
     asm.and_reg(11, 1, 12)  # x11 = n & 1
     asm.movz(12, 0)  # x12 = 0 (pair mode)
@@ -537,50 +537,60 @@ def emit_gpd_eval_subroutine(asm: Arm64Asm) -> None:
     asm.bl("_log1p_2d")
     asm.orr_v16b(15, 0, 0)
 
-    # Compute small-|t| mask in v29 = (1e-3 > |t|), and safe t_inv in v30, v31
+    # Compute small-|t| mask in v29 = (0.05 > |t|), and safe t_inv in v30, v31
     asm.fabs_2d(0, 11)
-    asm.fcmgt_2d(29, 27, 0)  # v29 = mask: |t| < 1e-3
+    asm.fcmgt_2d(29, 27, 0)  # v29 = mask: |t| < 0.05
     asm.orr_v16b(1, 29, 29)
     asm.bsl_16b(1, 25, 11)  # v1 = t_safe = (small ? 1.0 : t)
     asm.fdiv_2d(30, 25, 1)  # v30 = inv_t
     asm.fmul_2d(31, 30, 30)  # v31 = inv_t^2
 
-    # --- phi1 in v4 ---
-    asm.ldr_q_lit(0, p1_c[0])
-    for lbl in p1_c[1:]:
-        asm.ldr_q_lit(1, lbl)
-        asm.fmla_2d(1, 0, 11)
-        asm.orr_v16b(0, 1, 1)
-    asm.fmul_2d(2, 15, 30)  # e1 = lp * inv_t
-    asm.orr_v16b(4, 29, 29)
-    asm.bsl_16b(4, 0, 2)  # v4 = phi1
-
-    # --- phi2 in v5 ---
-    asm.ldr_q_lit(0, p2_c[0])
-    for lbl in p2_c[1:]:
-        asm.ldr_q_lit(1, lbl)
-        asm.fmla_2d(1, 0, 11)
-        asm.orr_v16b(0, 1, 1)
+    # Exact rational formulas for |t| >= 0.05 -> v4=e1, v5=e2, v6=e3
     asm.fmul_2d(3, 11, 13)  # v3 = t * inv1
-    asm.fsub_2d(2, 15, 3)  # lp - t*inv1
-    asm.fmul_2d(2, 2, 31)  # e2 = (lp - t*inv1) * inv_t^2
-    asm.orr_v16b(5, 29, 29)
-    asm.bsl_16b(5, 0, 2)  # v5 = phi2
-
-    # --- phi3 in v6 ---
-    asm.ldr_q_lit(0, p3_c[0])
-    for lbl in p3_c[1:]:
-        asm.ldr_q_lit(1, lbl)
-        asm.fmla_2d(1, 0, 11)
-        asm.orr_v16b(0, 1, 1)
-    asm.fsub_2d(2, 3, 15)  # t*inv1 - lp
-    asm.fmul_2d(2, 2, 26)  # 2*(t*inv1 - lp)
+    asm.fmul_2d(4, 15, 30)  # v4 = e1 = lp * inv_t
+    asm.fsub_2d(5, 15, 3)  # lp - t*inv1
+    asm.fmul_2d(5, 5, 31)  # v5 = e2 = (lp - t*inv1) * inv_t^2
+    asm.fsub_2d(6, 3, 15)  # t*inv1 - lp
+    asm.fmul_2d(6, 6, 26)  # 2*(t*inv1 - lp)
     asm.fmul_2d(7, 11, 11)  # t^2
-    asm.fmla_2d(2, 7, 14)  # 2*(t*inv1 - lp) + t^2 * inv2
+    asm.fmla_2d(6, 7, 14)  # 2*(t*inv1 - lp) + t^2 * inv2
     asm.fmul_2d(7, 31, 30)  # inv_t^3
-    asm.fmul_2d(2, 2, 7)  # e3
-    asm.orr_v16b(6, 29, 29)
-    asm.bsl_16b(6, 0, 2)  # v6 = phi3
+    asm.fmul_2d(6, 6, 7)  # v6 = e3
+
+    # Skip degree-11 Taylor evaluation whenever neither lane has |t| < 0.05 (bit-identical!)
+    asm.fmov_x_d(0, 29)
+    asm.umov_x_d1(1, 29)
+    asm.orr_reg(0, 0, 1)
+    asm.cbz(0, "_ge_phi_ready")
+
+    # Interleaved 3-chain degree-11 Horner for phi1 (v0), phi2 (v1), phi3 (v2) with ping-pong
+    asm.ldr_q_lit(0, p1_c[0])
+    asm.ldr_q_lit(1, p2_c[0])
+    asm.ldr_q_lit(2, p3_c[0])
+    c1, c2, c3 = 0, 1, 2
+    n1, n2, n3 = 3, 7, 8
+    for k_idx in range(1, len(p1_c)):
+        asm.ldr_q_lit(n1, p1_c[k_idx])
+        asm.ldr_q_lit(n2, p2_c[k_idx])
+        asm.ldr_q_lit(n3, p3_c[k_idx])
+        asm.fmla_2d(n1, c1, 11)
+        asm.fmla_2d(n2, c2, 11)
+        asm.fmla_2d(n3, c3, 11)
+        c1, n1 = n1, c1
+        c2, n2 = n2, c2
+        c3, n3 = n3, c3
+
+    asm.orr_v16b(n1, 29, 29)
+    asm.bsl_16b(n1, c1, 4)
+    asm.orr_v16b(4, n1, n1)  # v4 = phi1
+    asm.orr_v16b(n2, 29, 29)
+    asm.bsl_16b(n2, c2, 5)
+    asm.orr_v16b(5, n2, n2)  # v5 = phi2
+    asm.orr_v16b(n3, 29, 29)
+    asm.bsl_16b(n3, c3, 6)
+    asm.orr_v16b(6, n3, n3)  # v6 = phi3
+
+    asm.label("_ge_phi_ready")
 
     # Compute 6 lane-wise contributions in v0..v5:
     # c_ll  = lp + z * phi1
@@ -759,56 +769,66 @@ def emit_profile_eval_and_mle(asm: Arm64Asm) -> None:
     asm.sub_imm(10, 10, 1)
 
     asm.label("_pe_gen_body")
+    # Overlap all 3 NEON FP64 divides (inv1, st, zm) + Even-Odd Split Horner (halves FMA latency!)
     asm.fmul_2d(10, 19, 9)  # v10 = t = s * z
     asm.fadd_2d(11, 20, 10)  # v11 = 1 + t
-    asm.fdiv_2d(11, 20, 11)  # v11 = inv1
-
-    # Small-|t| path -> v8 = 2*st*poly(st^2) using hoisted v23..v31
-    asm.fadd_2d(2, 10, 21)  # 2 + t
-    asm.fdiv_2d(0, 10, 2)  # st = t / (2 + t)
-    asm.fmul_2d(1, 0, 0)  # w = st^2
-    asm.orr_v16b(2, 23, 23)
-    cur, nxt = 2, 3
-    for r_c in range(24, 32):
-        asm.orr_v16b(nxt, r_c, r_c)
-        asm.fmla_2d(nxt, cur, 1)
-        cur, nxt = nxt, cur
-    asm.orr_v16b(nxt, 20, 20)
-    asm.fmla_2d(nxt, cur, 1)
-    asm.fadd_2d(8, 0, 0)
-    asm.fmul_2d(8, 8, nxt)  # v8 = small_res
-
-    # General ln(max(1 + t, 1e-300)) -> v0 using hoisted v12(magic), v13(mask), v23..v31, v15(ln2_hi)
-    asm.fadd_2d(0, 20, 10)
     asm.ldr_q_lit(1, v_tiny_pe)
-    asm.fmax_2d(0, 0, 1)
+    asm.fmax_2d(0, 11, 1)  # max(1 + t, 1e-300)
     asm.sub_2d(3, 0, 12)
-    asm.sshr_2d_imm(4, 3, 52)  # k
+    asm.sshr_2d_imm(8, 3, 52)  # v8 = k (signed int64)
     asm.and_v16b(3, 3, 13)
-    asm.add_2d(0, 3, 12)  # m
-    asm.fsub_2d(2, 0, 20)
-    asm.fadd_2d(3, 0, 20)
-    asm.fdiv_2d(0, 2, 3)  # z_m
-    asm.fmul_2d(1, 0, 0)  # w_m
-    asm.orr_v16b(2, 23, 23)
-    cur, nxt = 2, 3
-    for r_c in range(24, 32):
-        asm.orr_v16b(nxt, r_c, r_c)
-        asm.fmla_2d(nxt, cur, 1)
-        cur, nxt = nxt, cur
-    asm.orr_v16b(nxt, 20, 20)
-    asm.fmla_2d(nxt, cur, 1)
-    asm.fadd_2d(0, 0, 0)
-    asm.fmul_2d(0, 0, nxt)
-    asm.scvtf_2d(4, 4)
+    asm.add_2d(0, 3, 12)  # v0 = m
+    asm.fsub_2d(2, 0, 20)  # v2 = m - 1
+    asm.fadd_2d(3, 0, 20)  # v3 = m + 1
+    asm.fadd_2d(1, 10, 21)  # v1 = 2 + t
+
+    # 3 independent NEON divides issued back-to-back
+    asm.fdiv_2d(11, 20, 11)  # v11 = inv1 = 1 / (1 + t)
+    asm.fdiv_2d(0, 10, 1)  # v0 = st = t / (2 + t)
+    asm.fdiv_2d(1, 2, 3)  # v1 = zm = (m - 1) / (m + 1)
+
+    # Small-|t| Even-Odd Split Horner (ping-pong, zero copy moves!) -> v7 = small_res
+    asm.fmul_2d(2, 0, 0)  # v2 = w_s = st^2
+    asm.fmul_2d(3, 2, 2)  # v3 = w_s^2
+    asm.orr_v16b(4, 24, 24)  # pe = 1/17
+    asm.orr_v16b(5, 23, 23)  # po = 1/19
+    ce, co, ne, no = 4, 5, 6, 7
+    for ev_r, od_r in ((26, 25), (28, 27), (30, 29), (20, 31)):
+        asm.orr_v16b(ne, ev_r, ev_r)
+        asm.orr_v16b(no, od_r, od_r)
+        asm.fmla_2d(ne, ce, 3)
+        asm.fmla_2d(no, co, 3)
+        ce, ne = ne, ce
+        co, no = no, co
+    asm.fmla_2d(ce, co, 2)  # poly_s = pe + w_s * po
+    asm.fadd_2d(0, 0, 0)  # 2*st
+    asm.fmul_2d(7, 0, ce)  # v7 = small_res
+
+    # General ln(1+t) Even-Odd Split Horner (ping-pong, zero copy moves!) -> v0 = ln(1+t)
+    asm.fmul_2d(2, 1, 1)  # v2 = w_m = zm^2
+    asm.fmul_2d(3, 2, 2)  # v3 = w_m^2
+    asm.orr_v16b(4, 24, 24)  # pe = 1/17
+    asm.orr_v16b(5, 23, 23)  # po = 1/19
+    ce, co, ne, no = 4, 5, 0, 6
+    for ev_r, od_r in ((26, 25), (28, 27), (30, 29), (20, 31)):
+        asm.orr_v16b(ne, ev_r, ev_r)
+        asm.orr_v16b(no, od_r, od_r)
+        asm.fmla_2d(ne, ce, 3)
+        asm.fmla_2d(no, co, 3)
+        ce, ne = ne, ce
+        co, no = no, co
+    asm.fmla_2d(ce, co, 2)  # poly_m = pe + w_m * po
+    asm.fadd_2d(1, 1, 1)  # 2*zm
+    asm.fmul_2d(0, 1, ce)  # ln(m)
+    asm.scvtf_2d(8, 8)
     asm.ldr_q_lit(5, v_ln2_lo_pe)
-    asm.fmla_2d(0, 4, 5)
-    asm.fmla_2d(0, 4, 15)  # v0 = ln(1 + t)
+    asm.fmla_2d(0, 8, 5)
+    asm.fmla_2d(0, 8, 15)  # v0 = ln(1 + t)
 
     # Blend by (0.25 >= |t|)
     asm.fabs_2d(1, 10)
     asm.fcmge_2d(2, 22, 1)
-    asm.bsl_16b(2, 8, 0)  # v2 = log1p(t)
+    asm.bsl_16b(2, 7, 0)  # v2 = log1p(t)
     asm.fmul_2d(1, 11, 11)  # v1 = inv2
 
     asm.cbz(12, "_pe_gen_acc")
@@ -823,8 +843,54 @@ def emit_profile_eval_and_mle(asm: Arm64Asm) -> None:
     asm.cbz(12, "_pe_gen_check")
     asm.b("_pe_fast_done")
 
-    # ---- Ultra-fast hoisted loop (1e-4 <= |s| <= 0.25): |s*z| <= 0.25 guaranteed! ----
+    # ---- Ultra-fast hoisted 4-wide (2x-unrolled) loop (1e-4 <= |s| <= 0.25): |s*z| <= 0.25 guaranteed! ----
     asm.label("_pe_fast_qtr_check")
+    asm.cmp_imm(10, 2)
+    asm.b_cond("lo", "_pe_fast_qtr_rem")
+    # Process 4 doubles (2 NEON pairs) per iteration with overlapped fdiv.2d & dual Horner chains!
+    asm.ldp_q_post(8, 9, 9, 32)  # v8 = z_A, v9 = z_B
+    asm.sub_imm(10, 10, 2)
+    asm.fmul_2d(10, 19, 8)  # t_A = s * z_A
+    asm.fmul_2d(11, 19, 9)  # t_B = s * z_B
+    asm.fadd_2d(12, 20, 10)  # 1 + t_A
+    asm.fadd_2d(13, 20, 11)  # 1 + t_B
+    asm.fadd_2d(0, 10, 21)  # 2 + t_A
+    asm.fadd_2d(1, 11, 21)  # 2 + t_B
+    # 4 independent NEON FP64 divides overlapped in Apple Silicon FP pipes
+    asm.fdiv_2d(12, 20, 12)  # inv1_A
+    asm.fdiv_2d(13, 20, 13)  # inv1_B
+    asm.fdiv_2d(0, 10, 0)  # st_A
+    asm.fdiv_2d(1, 11, 1)  # st_B
+    asm.fmul_2d(2, 0, 0)  # w_A = st_A^2
+    asm.fmul_2d(3, 1, 1)  # w_B = st_B^2
+    asm.orr_v16b(4, 23, 23)
+    asm.orr_v16b(6, 23, 23)
+    cur_a, nxt_a = 4, 5
+    cur_b, nxt_b = 6, 7
+    for r_c in range(24, 32):
+        asm.orr_v16b(nxt_a, r_c, r_c)
+        asm.orr_v16b(nxt_b, r_c, r_c)
+        asm.fmla_2d(nxt_a, cur_a, 2)
+        asm.fmla_2d(nxt_b, cur_b, 3)
+        cur_a, nxt_a = nxt_a, cur_a
+        cur_b, nxt_b = nxt_b, cur_b
+    asm.orr_v16b(nxt_a, 20, 20)
+    asm.orr_v16b(nxt_b, 20, 20)
+    asm.fmla_2d(nxt_a, cur_a, 2)
+    asm.fmla_2d(nxt_b, cur_b, 3)
+    asm.fadd_2d(0, 0, 0)  # 2*st_A
+    asm.fadd_2d(1, 1, 1)  # 2*st_B
+    asm.fmul_2d(0, 0, nxt_a)  # lp_A
+    asm.fmul_2d(1, 1, nxt_b)  # lp_B
+    asm.fadd_2d(16, 16, 0)
+    asm.fadd_2d(16, 16, 1)
+    asm.fadd_2d(17, 17, 12)
+    asm.fadd_2d(17, 17, 13)
+    asm.fmla_2d(18, 12, 12)
+    asm.fmla_2d(18, 13, 13)
+    asm.b("_pe_fast_qtr_check")
+
+    asm.label("_pe_fast_qtr_rem")
     asm.cbnz(10, "_pe_fast_qtr_load")
     asm.cbz(11, "_pe_fast_done")
     asm.ldr_d(9, 9, 0)
@@ -863,7 +929,7 @@ def emit_profile_eval_and_mle(asm: Arm64Asm) -> None:
     asm.fadd_2d(16, 16, 2)
     asm.fadd_2d(17, 17, 11)
     asm.fadd_2d(18, 18, 1)
-    asm.cbz(12, "_pe_fast_qtr_check")
+    asm.cbz(12, "_pe_fast_qtr_rem")
 
     asm.label("_pe_fast_done")
     asm.faddp_d(16, 16)
@@ -1058,8 +1124,15 @@ def emit_profile_eval_and_mle(asm: Arm64Asm) -> None:
     neg_grid_lbl = asm.add_rodata(
         "_mle_neg_grid", b"".join(struct.pack("<d", v) for v in neg_grid_vals), align=8
     )
+    pos_probe_vals = (0.05, 0.25, 1.0, 4.0)
+    pos_probe_lbl = asm.add_rodata(
+        "_mle_pos_probe", b"".join(struct.pack("<d", v) for v in pos_probe_vals), align=8
+    )
+    neg_probe_vals = (-0.98, -0.75, -0.25)
+    neg_probe_lbl = asm.add_rodata(
+        "_mle_neg_probe", b"".join(struct.pack("<d", v) for v in neg_probe_vals), align=8
+    )
     c_1e_15 = asm.add_f64_const("_mle_1e_15", 1e-15)
-    c_n1e_15 = asm.add_f64_const("_mle_n1e_15", -1e-15)
     c_1e_12 = asm.add_f64_const("_mle_1e_12", 1e-12)
     c_1e_11 = asm.add_f64_const("_mle_1e_11", 1e-11)
     c_1e_30 = asm.add_f64_const("_mle_1e_30", 1e-30)
@@ -1068,20 +1141,22 @@ def emit_profile_eval_and_mle(asm: Arm64Asm) -> None:
     c_neg_one = asm.add_f64_const("_mle_neg_one", -1.0)
     c_nan = asm.add_u64_const("_mle_nan", 0x7FF8000000000000)
 
-    # Stack frame inside _gpd_fit_mle (176 bytes):
+    # Stack frame inside _gpd_fit_mle (192 bytes):
     #   [SP+128..175] ev  (6 doubles: ll, g_xi, g_beta, h_xx, h_xb, h_bb)
     #   [SP+48..95]   nev (6 doubles)
-    #   [SP+96]       d0 (score at s=0) / scratch
-    #   [SP+104]      nx
-    #   [SP+112]      nb
+    #   [SP+96]       d0 (score at s=0)
+    #   [SP+104]      nx / saved prev_s
+    #   [SP+112]      nb / saved prev_h
     #   [SP+120]      best_ll
+    #   [SP+176]      saved s_cur (during neg grid loop)
+    #   [SP+184]      saved h_cur (during neg grid loop)
     asm.label("_gpd_fit_mle")
     asm.stp_pre(FP, LR, SP, -16)
     asm.stp_pre(19, 20, SP, -16)
     asm.stp_pre(21, 22, SP, -16)
     asm.stp_pre(23, 24, SP, -16)
     _save_callee_d(asm, [8, 9, 10, 11, 12, 13, 14, 15])
-    asm.sub_imm(SP, SP, 176)
+    asm.sub_imm(SP, SP, 192)
 
     asm.mov(19, 0)  # x19 = y_ptr
     asm.mov(20, 1)  # x20 = z_buf
@@ -1139,18 +1214,52 @@ def emit_profile_eval_and_mle(asm: Arm64Asm) -> None:
     asm.ldr_d(14, SP, 128)  # d14 = best_ll
     asm.str_d(14, SP, 120)
 
-    # Branch on d0 > 1e-15 vs d0 < -1e-15
-    asm.ldr_d(11, SP, 96)
+    def _emit_check_cand_inline(tag: str) -> None:
+        """Evaluate Grimshaw root (d0=root_s, d1=root_sl) and update (d12, d13, [SP+120]) if better."""
+        asm.ldr_d_lit(2, c_neg_one)
+        asm.fcmp_d(1, 2)
+        asm.b_cond("ls", f"_mle_cc_done_{tag}")
+        asm.fmov_d(10, 1)  # cand_xi = root_sl
+        asm.fabs_d(2, 0)
+        asm.ldr_d_lit(3, c_1e_12)
+        asm.fcmp_d(2, 3)
+        asm.b_cond("ls", f"_mle_cc_bm_{tag}")
+        asm.fmul_d(11, 8, 1)  # max_y * root_sl
+        asm.fdiv_d(11, 11, 0)  # cand_beta
+        asm.b(f"_mle_cc_val_{tag}")
+        asm.label(f"_mle_cc_bm_{tag}")
+        asm.fmov_d(11, 9)
+        asm.label(f"_mle_cc_val_{tag}")
+        asm.fcmp_d_zero(11)
+        asm.b_cond("ls", f"_mle_cc_done_{tag}")
+        asm.fmul_d(2, 10, 8)
+        asm.fdiv_d(2, 2, 11)
+        asm.ldr_d_lit(3, c_one)
+        asm.fadd_d(2, 2, 3)
+        asm.fcmp_d_zero(2)
+        asm.b_cond("ls", f"_mle_cc_done_{tag}")
+        asm.mov(0, 19)
+        asm.mov(1, 21)
+        asm.fmov_d(0, 10)
+        asm.fmov_d(1, 11)
+        asm.add_imm(2, SP, 48)
+        asm.bl("_gpd_eval_ll_grad_hess")
+        asm.ldr_d(0, SP, 48)
+        asm.ldr_d(14, SP, 120)
+        asm.fcmp_d(0, 14)
+        asm.b_cond("ls", f"_mle_cc_done_{tag}")
+        asm.fmov_d(12, 10)
+        asm.fmov_d(13, 11)
+        asm.str_d(0, SP, 120)
+        asm.label(f"_mle_cc_done_{tag}")
+
+    # ---- Stage 1A: Positive branch (s > 0) ----
+    asm.ldr_d(11, SP, 96)  # d0
     asm.ldr_d_lit(0, c_1e_15)
     asm.fcmp_d(11, 0)
-    asm.b_cond("gt", "_mle_pos_branch")
-    asm.ldr_d_lit(0, c_n1e_15)
-    asm.fcmp_d(11, 0)
-    asm.b_cond("mi", "_mle_neg_branch")
-    asm.b("_mle_stage2")
+    asm.b_cond("ls", "_mle_pos_probe_entry")
 
-    # ---- Positive branch: bracket starting at s = 1.0 ----
-    asm.label("_mle_pos_branch")
+    # d0 > 1e-15: fast walk from s = 1.0
     asm.ldr_d_lit(10, c_one)  # d10 = s = 1.0
     asm.mov(0, 20)
     asm.mov(1, 21)
@@ -1163,7 +1272,7 @@ def emit_profile_eval_and_mle(asm: Arm64Asm) -> None:
 
     # Walk upward (hi *= 4)
     asm.ldr_d_lit(15, c_four)
-    asm.fmul_d(15, 10, 15)  # d15 = hi
+    asm.fmul_d(15, 10, 15)
     asm.label("_mle_pos_up_loop")
     asm.mov(0, 20)
     asm.mov(1, 21)
@@ -1171,14 +1280,14 @@ def emit_profile_eval_and_mle(asm: Arm64Asm) -> None:
     asm.bl("_profile_eval")
     asm.fcmp_d_zero(0)
     asm.b_cond("gt", "_mle_pos_up_step")
-    # Bracketed [d10, d15] with h_lo = d11
     asm.mov(0, 20)
     asm.mov(1, 21)
     asm.fmov_d(0, 10)
     asm.fmov_d(1, 15)
     asm.fmov_d(2, 11)
-    asm.bl("_refine_profile_root")  # d0 = root_s, d1 = root_sl
-    asm.b("_mle_check_cand")
+    asm.bl("_refine_profile_root")
+    _emit_check_cand_inline("pos_up")
+    asm.b("_mle_neg_entry")
 
     asm.label("_mle_pos_up_step")
     asm.fmov_d(10, 15)
@@ -1187,11 +1296,10 @@ def emit_profile_eval_and_mle(asm: Arm64Asm) -> None:
     asm.fmul_d(15, 15, 1)
     asm.subs_imm(23, 23, 1)
     asm.b_cond("ne", "_mle_pos_up_loop")
-    asm.b("_mle_stage2")
+    asm.b("_mle_neg_entry")
 
     # Walk downward (lo *= 0.25)
     asm.label("_mle_pos_down")
-    # d10 = hi, d11 = h_hi (<= 0); d15 = lo = 0.25
     asm.ldr_d_lit(15, c_quarter)
     asm.fmul_d(15, 10, 15)
     asm.label("_mle_pos_dn_loop")
@@ -1201,14 +1309,14 @@ def emit_profile_eval_and_mle(asm: Arm64Asm) -> None:
     asm.bl("_profile_eval")
     asm.fcmp_d_zero(0)
     asm.b_cond("mi", "_mle_pos_dn_step")
-    # Bracketed [d15, d10] with h_lo = d0 (>= 0)
     asm.mov(0, 20)
     asm.mov(1, 21)
     asm.fmov_d(2, 0)
     asm.fmov_d(0, 15)
     asm.fmov_d(1, 10)
     asm.bl("_refine_profile_root")
-    asm.b("_mle_check_cand")
+    _emit_check_cand_inline("pos_dn")
+    asm.b("_mle_neg_entry")
 
     asm.label("_mle_pos_dn_step")
     asm.fmov_d(10, 15)
@@ -1217,28 +1325,80 @@ def emit_profile_eval_and_mle(asm: Arm64Asm) -> None:
     asm.fmul_d(15, 15, 1)
     asm.subs_imm(23, 23, 1)
     asm.b_cond("ne", "_mle_pos_dn_loop")
-    asm.b("_mle_stage2")
+    asm.b("_mle_neg_entry")
 
-    # ---- Negative branch: scan 24-point NEG_GRID from right (idx=23) to left (idx=0) ----
-    asm.label("_mle_neg_branch")
-    asm.adr(24, neg_grid_lbl)
-    asm.movz(23, 23)  # idx = 23
-    asm.ldr_d_reg_lsl3(10, 24, 23)  # d10 = prev_s
+    # d0 <= 1e-15: probe POS_PROBE[4] = {0.05, 0.25, 1.0, 4.0} for any h > 0
+    asm.label("_mle_pos_probe_entry")
+    asm.adr(24, pos_probe_lbl)
+    asm.movz(23, 0)
+    asm.label("_mle_pos_probe_loop")
+    asm.cmp_imm(23, 4)
+    asm.b_cond("hs", "_mle_neg_entry")
+    asm.ldr_d_reg_lsl3(10, 24, 23)  # probe s
     asm.mov(0, 20)
     asm.mov(1, 21)
     asm.fmov_d(0, 10)
     asm.bl("_profile_eval")
-    asm.fmov_d(11, 0)  # d11 = prev_h
+    asm.fcmp_d_zero(0)
+    asm.b_cond("gt", "_mle_pos_probe_hit")
+    asm.add_imm(23, 23, 1)
+    asm.b("_mle_pos_probe_loop")
+
+    asm.label("_mle_pos_probe_hit")
+    asm.fmov_d(11, 0)  # h_lo > 0 at d10 = lo
+    asm.movz(23, 32)
+    asm.ldr_d_lit(15, c_four)
+    asm.fmul_d(15, 10, 15)
+    asm.b("_mle_pos_up_loop")
+
+    # ---- Stage 1B: Negative branch (s < 0) ----
+    # Always scan NEG_GRID when d0 <= 1e-15; when d0 > 1e-15, probe {-0.98, -0.75, -0.25}
+    # and trigger full NEG_GRID scan if any probe has h <= 0.
+    asm.label("_mle_neg_entry")
+    asm.ldr_d(11, SP, 96)  # d0
+    asm.ldr_d_lit(0, c_1e_15)
+    asm.fcmp_d(11, 0)
+    asm.b_cond("ls", "_mle_neg_scan")
+
+    asm.adr(24, neg_probe_lbl)
+    asm.movz(23, 0)
+    asm.label("_mle_neg_probe_loop")
+    asm.cmp_imm(23, 3)
+    asm.b_cond("hs", "_mle_stage2")
+    asm.ldr_d_reg_lsl3(10, 24, 23)
+    asm.mov(0, 20)
+    asm.mov(1, 21)
+    asm.fmov_d(0, 10)
+    asm.bl("_profile_eval")
+    asm.fcmp_d_zero(0)
+    asm.b_cond("ls", "_mle_neg_scan")
+    asm.add_imm(23, 23, 1)
+    asm.b("_mle_neg_probe_loop")
+
+    # Full NEG_GRID scan checking ALL local-max crossings (h >= 0 && prev_h <= 0)
+    asm.label("_mle_neg_scan")
+    asm.adr(24, neg_grid_lbl)
+    asm.movz(23, 23)  # idx = 23
+    asm.ldr_d_reg_lsl3(10, 24, 23)  # prev_s
+    asm.str_d(10, SP, 104)
+    asm.mov(0, 20)
+    asm.mov(1, 21)
+    asm.fmov_d(0, 10)
+    asm.bl("_profile_eval")
+    asm.str_d(0, SP, 112)  # prev_h
 
     asm.label("_mle_neg_loop")
     asm.cbz(23, "_mle_stage2")
     asm.sub_imm(23, 23, 1)
-    asm.ldr_d_reg_lsl3(15, 24, 23)  # d15 = s
+    asm.ldr_d_reg_lsl3(15, 24, 23)  # s
+    asm.str_d(15, SP, 176)
     asm.mov(0, 20)
     asm.mov(1, 21)
     asm.fmov_d(0, 15)
     asm.bl("_profile_eval")  # d0 = h
-    # Check h >= 0 and prev_h <= 0
+    asm.str_d(0, SP, 184)
+
+    asm.ldr_d(11, SP, 112)  # prev_h
     asm.fcmp_d_zero(0)
     asm.b_cond("mi", "_mle_neg_next")
     asm.fcmp_d_zero(11)
@@ -1247,55 +1407,17 @@ def emit_profile_eval_and_mle(asm: Arm64Asm) -> None:
     asm.mov(0, 20)
     asm.mov(1, 21)
     asm.fmov_d(2, 0)  # h_lo = h
-    asm.fmov_d(0, 15)  # lo = s
-    asm.fmov_d(1, 10)  # hi = prev_s
+    asm.ldr_d(0, SP, 176)  # lo = s
+    asm.ldr_d(1, SP, 104)  # hi = prev_s
     asm.bl("_refine_profile_root")  # d0 = root_s, d1 = root_sl
-    asm.ldr_d_lit(2, c_neg_one)
-    asm.fcmp_d(1, 2)
-    asm.b_cond("gt", "_mle_check_cand")
-    asm.b("_mle_stage2")
+    _emit_check_cand_inline("neg")
 
     asm.label("_mle_neg_next")
-    asm.fmov_d(10, 15)
-    asm.fmov_d(11, 0)
+    asm.ldr_d(0, SP, 176)
+    asm.str_d(0, SP, 104)  # prev_s = s
+    asm.ldr_d(0, SP, 184)
+    asm.str_d(0, SP, 112)  # prev_h = h
     asm.b("_mle_neg_loop")
-
-    # ---- Evaluate candidate (d0 = root_s, d1 = root_sl) ----
-    asm.label("_mle_check_cand")
-    asm.fmov_d(10, 1)  # cand_xi = root_sl
-    asm.fabs_d(2, 0)
-    asm.ldr_d_lit(3, c_1e_12)
-    asm.fcmp_d(2, 3)
-    asm.b_cond("ls", "_mle_cand_bmean")
-    asm.fmul_d(11, 8, 1)  # max_y * root_sl
-    asm.fdiv_d(11, 11, 0)  # cand_beta = max_y * root_sl / root_s
-    asm.b("_mle_cand_valid")
-    asm.label("_mle_cand_bmean")
-    asm.fmov_d(11, 9)
-
-    asm.label("_mle_cand_valid")
-    asm.fcmp_d_zero(11)
-    asm.b_cond("ls", "_mle_stage2")
-    asm.fmul_d(2, 10, 8)
-    asm.fdiv_d(2, 2, 11)
-    asm.ldr_d_lit(3, c_one)
-    asm.fadd_d(2, 2, 3)
-    asm.fcmp_d_zero(2)
-    asm.b_cond("ls", "_mle_stage2")
-
-    asm.mov(0, 19)
-    asm.mov(1, 21)
-    asm.fmov_d(0, 10)
-    asm.fmov_d(1, 11)
-    asm.add_imm(2, SP, 48)
-    asm.bl("_gpd_eval_ll_grad_hess")
-    asm.ldr_d(0, SP, 48)  # cand_ll
-    asm.ldr_d(14, SP, 120)  # best_ll
-    asm.fcmp_d(0, 14)
-    asm.b_cond("ls", "_mle_stage2")
-    asm.fmov_d(12, 10)
-    asm.fmov_d(13, 11)
-    asm.str_d(0, SP, 120)
 
     # ---- Stage 2: Exact 2D Safeguarded Newton-Raphson Polish (up to 12 iters) ----
     # d12 = xi, d13 = beta
@@ -1465,7 +1587,7 @@ def emit_profile_eval_and_mle(asm: Arm64Asm) -> None:
     asm.str_d(0, 22, 48)
 
     asm.label("_mle_ret")
-    asm.add_imm(SP, SP, 176)
+    asm.add_imm(SP, SP, 192)
     _restore_callee_d(asm, [8, 9, 10, 11, 12, 13, 14, 15])
     asm.ldp_post(23, 24, SP, 16)
     asm.ldp_post(21, 22, SP, 16)
@@ -1500,11 +1622,11 @@ def emit_var_es_and_profile_ci(asm: Arm64Asm) -> None:
     asm.fmov_d(9, 1)  # p_u
     asm.fmov_d(10, 2)  # alpha
 
-    # q_ratio = p_u / (1 - alpha)
-    asm.ldr_d_lit(0, c_one)
-    asm.fsub_d(0, 0, 10)  # 1 - alpha
+    # q_ratio = p_u / (1 - alpha); reject alpha <= 1 - p_u (below-threshold body extrapolation!)
+    asm.ldr_d_lit(1, c_one)
+    asm.fsub_d(0, 1, 10)  # 1 - alpha
     asm.fdiv_d(0, 9, 0)  # q_ratio
-    asm.fcmp_d_zero(0)
+    asm.fcmp_d(0, 1)
     asm.b_cond("ls", "_ve_all_nan")
 
     asm.ldr_d(11, 19, 0)  # d11 = xi

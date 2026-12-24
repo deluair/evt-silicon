@@ -150,12 +150,15 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     #   [SP+512]     es_mult1
     #   [SP+520]     es_mult2
     #   [SP+528]     win_sorted ptr (separate from sorted_all!)
-    #   [SP+536..559] scratch (vars[4] / ess[4] -> let's allocate 608 B!)
     #   [SP+536..567] vars[4]
     #   [SP+568..599] ess[4]
+    #   [SP+600]     t (rolling loop index)
+    #   [SP+608]     in_dev (u32 zero-ext from fstat64 on input fd)
+    #   [SP+616]     in_ino (u64 from fstat64 on input fd)
+    #   [SP+624]     hdr_scratch ptr (1024 B scratch for fixed header packing outside timer)
     # =========================================================================
     asm.label("_start")
-    asm.sub_imm(SP, SP, 608)
+    asm.sub_imm(SP, SP, 640)
 
     # 1. argc must equal 3
     asm.cmp_imm(0, 3)
@@ -173,8 +176,10 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.bl("_open_mmap_ro")  # x0=ptr, x1=file_size, x2=in_dev, x3=in_ino
     asm.mov(19, 0)  # x19 = input map ptr
     asm.mov(28, 1)  # temp x28 = file_size
+    asm.str(2, SP, 608)  # save in_dev for TOCTOU-safe _write_file
+    asm.str(3, SP, 616)  # save in_ino for TOCTOU-safe _write_file
 
-    # 3. Aliasing guard: exit 4 BEFORE any O_TRUNC if in_path == out_path or same (st_dev, st_ino)
+    # 3. Fast early aliasing guard (authoritative fstat64-after-open check also runs in _write_file)
     asm.ldr(0, SP, 0)
     asm.mov(1, 27)
     # x2, x3 already hold in_dev, in_ino!
@@ -316,14 +321,17 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.add_imm(28, 1, OUTPUT_HDR_BYTES)  # x28 = out_bytes
     emit_mmap_anon(asm, 28, 20, EXIT_MMAP_FAIL)  # x20 = out_buf
 
-    # Single anonymous mmap for workspace: 4 * n_obs * 8 bytes (y_buf, z_buf, sorted_all, win_sorted)
-    asm.lsl_imm(1, 25, 5)  # 32 * n_obs bytes (in x1 because emit_mmap_anon zeroes x0 first!)
+    # Single anonymous mmap for workspace: 4 * n_obs * 8 + 1024 bytes (y_buf, z_buf, sorted_all, win_sorted, hdr_scratch)
+    asm.lsl_imm(1, 25, 5)  # 32 * n_obs bytes
+    asm.add_imm(1, 1, OUTPUT_HDR_BYTES)  # + 1024 B for hdr_scratch
     emit_mmap_anon(asm, 1, 22, EXIT_MMAP_FAIL)  # x22 = y_buf
     asm.lsl_imm(1, 25, 3)  # n_obs * 8 bytes
     asm.add(23, 22, 1)  # x23 = z_buf
     asm.add(24, 23, 1)  # x24 = sorted_all
     asm.add(2, 24, 1)  # win_sorted
     asm.str(2, SP, 528)
+    asm.add(3, 2, 1)  # hdr_scratch (1024 B zeroed)
+    asm.str(3, SP, 624)
 
     # ======================== START COMPUTE TIMER ========================
     asm.isb()
@@ -366,14 +374,19 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.fdiv_d(11, 9, 0)  # d11 = me_main
     asm.str_d(11, SP, 80)
 
-    # se_me_main = sqrt(sum((y - me)^2) / (n*(n-1)))
+    # Overflow-safe se_me_main = sqrt(sum(((y - me)/max_y)^2) / (n*(n-1))) * max_y
     asm.ldr_d_lit(12, c_zero)
+    asm.ldr_d_lit(0, c_one)
+    asm.ldr_d(1, SP, 72)  # max_y_main
+    asm.fdiv_d(13, 0, 1)  # d13 = inv_M
+    asm.fmul_d(14, 11, 13)  # d14 = me_s = me_main * inv_M
     asm.mov(13, 22)
     asm.ldr(14, SP, 64)
     asm.label("_s1_ss_loop")
     asm.cbz(14, "_s1_ss_done")
     asm.ldr_d_post(0, 13, 8)
-    asm.fsub_d(0, 0, 11)
+    asm.fmul_d(0, 0, 13)
+    asm.fsub_d(0, 0, 14)
     asm.fmadd_d(12, 0, 0, 12)
     asm.sub_imm(14, 14, 1)
     asm.b("_s1_ss_loop")
@@ -384,6 +397,8 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.ucvtf_d_x(1, 0)
     asm.fdiv_d(12, 12, 1)
     asm.fsqrt_d(12, 12)
+    asm.ldr_d(1, SP, 72)  # max_y_main
+    asm.fmul_d(12, 12, 1)
     asm.str_d(12, SP, 88)  # se_me_main
 
     # p_u_main = n_exc_main / n_obs
@@ -410,13 +425,20 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.add_imm(3, SP, 152)
     asm.bl("_gpd_fit_mle")
 
-    # Verify finite xi & beta > 0
-    asm.ldr_d(0, SP, 152)
+    # Verify finite xi, beta > 0, finite ll, and converged grad_norm <= 1e-6 (exit 12 on failure!)
+    asm.ldr_d(0, SP, 152)  # xi
     _emit_check_finite_d(asm, 0, "_err_solver_fail")
-    asm.ldr_d(1, SP, 160)
+    asm.ldr_d(1, SP, 160)  # beta
     _emit_check_finite_d(asm, 1, "_err_solver_fail")
     asm.fcmp_d_zero(1)
     asm.b_cond("ls", "_err_solver_fail")
+    asm.ldr_d(2, SP, 168)  # ll
+    _emit_check_finite_d(asm, 2, "_err_solver_fail")
+    asm.ldr_d(3, SP, 176)  # grad_norm
+    _emit_check_finite_d(asm, 3, "_err_solver_fail")
+    asm.ldr_d_lit(4, c_1e_6)
+    asm.fcmp_d(3, 4)
+    asm.b_cond("hi", "_err_solver_fail")
 
     # VaR/ES + Delta SEs at alpha1 -> [SP+208..239] and alpha2 -> [SP+240..271]
     asm.add_imm(0, SP, 152)
@@ -467,43 +489,44 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.ldr_d(5, SP, 248)  # se_var2
     asm.bl("_compute_profile_ci_var")
 
-    # Store Step 1 results directly into out_buf [64..303]
+    # Store Step 1 results into hdr_scratch [64..303] (copied to out_buf after timer stops!)
     asm.label("_s1_write_out")
+    asm.ldr(9, SP, 624)  # hdr_scratch
     for i in range(6):
         asm.ldr_d(0, SP, 104 + i * 8)
-        asm.str_d(0, 20, 64 + i * 8)
+        asm.str_d(0, 9, 64 + i * 8)
 
     asm.ldr_d(0, SP, 96)
-    asm.str_d(0, 20, 112)  # p_u
+    asm.str_d(0, 9, 112)  # p_u
     asm.ldr_d(0, SP, 80)
-    asm.str_d(0, 20, 120)  # me
+    asm.str_d(0, 9, 120)  # me
     asm.ldr_d(0, SP, 88)
-    asm.str_d(0, 20, 128)  # se_me
+    asm.str_d(0, 9, 128)  # se_me
     asm.ldr_d(0, SP, 152)  # xi
     asm.ldr_d(1, SP, 160)  # beta
     asm.ldr_d(2, 19, 40)  # u_main
-    asm.str_d(0, 20, 136)
-    asm.str_d(1, 20, 144)
+    asm.str_d(0, 9, 136)
+    asm.str_d(1, 9, 144)
     asm.fmsub_d(3, 0, 2, 1)  # beta - xi*u_main
-    asm.str_d(3, 20, 152)
+    asm.str_d(3, 9, 152)
     for idx, off in enumerate((168, 176, 184, 192, 200)):  # ll, gn, se_xi, se_beta, cov_xb
         asm.ldr_d(0, SP, off)
-        asm.str_d(0, 20, 160 + idx * 8)
+        asm.str_d(0, 9, 160 + idx * 8)
     for i in range(4):
         asm.ldr_d(0, SP, 208 + i * 8)
-        asm.str_d(0, 20, 200 + i * 8)
+        asm.str_d(0, 9, 200 + i * 8)
         asm.ldr_d(0, SP, 240 + i * 8)
-        asm.str_d(0, 20, 232 + i * 8)
+        asm.str_d(0, 9, 232 + i * 8)
     for i in range(4):
         asm.ldr_d(0, SP, 272 + i * 8)
-        asm.str_d(0, 20, 264 + i * 8)
+        asm.str_d(0, 9, 264 + i * 8)
     asm.ldr_d(0, SP, 72)
-    asm.str_d(0, 20, 296)  # max_y
+    asm.str_d(0, 9, 296)  # max_y
 
     # ---- Step 2: Runs Declustering at u_main (if FLAG_DECLUSTER) ----
     asm.ldr_d_lit(0, c_nan)
     for i in range(12):
-        asm.str_d(0, 20, 304 + i * 8)
+        asm.str_d(0, 9, 304 + i * 8)
     asm.tbz(26, 1, "_step3_thresh")
 
     asm.ldr_d(8, 19, 40)  # u_main
@@ -558,16 +581,17 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.fmax_d(12, 12, 10)
 
     asm.label("_s2_fit")
-    # Store n_cl, extremal_index, decl_pu
+    # Store n_cl, extremal_index, decl_pu into hdr_scratch
+    asm.ldr(9, SP, 624)
     asm.ucvtf_d_x(0, 10)  # (double)n_cl
-    asm.str_d(0, 20, 304)
+    asm.str_d(0, 9, 304)
     asm.ldr(1, SP, 64)  # n_exc_main
     asm.ucvtf_d_x(1, 1)
     asm.fdiv_d(1, 0, 1)
-    asm.str_d(1, 20, 312)  # extremal_index
+    asm.str_d(1, 9, 312)  # extremal_index
     asm.ucvtf_d_x(2, 25)  # n_obs
     asm.fdiv_d(2, 0, 2)  # decl_pu
-    asm.str_d(2, 20, 392)
+    asm.str_d(2, 9, 392)
     asm.str_d(2, SP, 536)  # save decl_pu
 
     asm.cmp_imm(10, 5)
@@ -582,6 +606,15 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.mov(1, 23)
     asm.add_imm(3, SP, 152)
     asm.bl("_gpd_fit_mle")
+
+    # Reject unconverged declustered fit (leave NaN)
+    asm.ldr_d(0, SP, 168)  # ll
+    _emit_check_finite_d(asm, 0, "_step3_thresh")
+    asm.ldr_d(1, SP, 176)  # grad_norm
+    _emit_check_finite_d(asm, 1, "_step3_thresh")
+    asm.ldr_d_lit(2, c_1e_6)
+    asm.fcmp_d(1, 2)
+    asm.b_cond("hi", "_step3_thresh")
 
     asm.add_imm(0, SP, 152)
     asm.mov(1, 25)
@@ -599,24 +632,25 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.ldr_d(2, 19, 56)
     asm.bl("_compute_var_es_ci")
 
+    asm.ldr(9, SP, 624)
     asm.ldr_d(0, SP, 152)
-    asm.str_d(0, 20, 320)  # decl_xi
+    asm.str_d(0, 9, 320)  # decl_xi
     asm.ldr_d(0, SP, 160)
-    asm.str_d(0, 20, 328)  # decl_beta
+    asm.str_d(0, 9, 328)  # decl_beta
     asm.ldr_d(0, SP, 168)
-    asm.str_d(0, 20, 336)  # decl_ll
+    asm.str_d(0, 9, 336)  # decl_ll
     asm.ldr_d(0, SP, 184)
-    asm.str_d(0, 20, 344)  # decl_se_xi
+    asm.str_d(0, 9, 344)  # decl_se_xi
     asm.ldr_d(0, SP, 192)
-    asm.str_d(0, 20, 352)  # decl_se_beta
+    asm.str_d(0, 9, 352)  # decl_se_beta
     asm.ldr_d(0, SP, 208)
-    asm.str_d(0, 20, 360)  # decl_var1
+    asm.str_d(0, 9, 360)  # decl_var1
     asm.ldr_d(0, SP, 224)
-    asm.str_d(0, 20, 368)  # decl_es1
+    asm.str_d(0, 9, 368)  # decl_es1
     asm.ldr_d(0, SP, 240)
-    asm.str_d(0, 20, 376)  # decl_var2
+    asm.str_d(0, 9, 376)  # decl_var2
     asm.ldr_d(0, SP, 256)
-    asm.str_d(0, 20, 384)  # decl_es2
+    asm.str_d(0, 9, 384)  # decl_es2
 
     # ---- Step 3: Multi-Threshold Stability & Mean-Excess Sweep ----
     asm.label("_step3_thresh")
@@ -706,14 +740,18 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.label("_s3_ext_done")
     asm.ucvtf_d_x(0, 14)
     asm.fdiv_d(10, 3, 0)  # d10 = me_k
-    # se_me_k
+    # Overflow-safe se_me_k scaled by inv_Mk = 1 / max_yk
     asm.ldr_d_lit(11, c_zero)
+    asm.ldr_d_lit(0, c_one)
+    asm.fdiv_d(12, 0, 9)  # d12 = inv_Mk
+    asm.fmul_d(13, 10, 12)  # d13 = me_k * inv_Mk
     asm.mov(0, 22)
     asm.mov(1, 14)
     asm.label("_s3_ss_loop")
     asm.cbz(1, "_s3_ss_done")
     asm.ldr_d_post(2, 0, 8)
-    asm.fsub_d(2, 2, 10)
+    asm.fmul_d(2, 2, 12)
+    asm.fsub_d(2, 2, 13)
     asm.fmadd_d(11, 2, 2, 11)
     asm.sub_imm(1, 1, 1)
     asm.b("_s3_ss_loop")
@@ -722,7 +760,8 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.mul(0, 0, 14)
     asm.ucvtf_d_x(1, 0)
     asm.fdiv_d(11, 11, 1)
-    asm.fsqrt_d(11, 11)  # d11 = se_me_k
+    asm.fsqrt_d(11, 11)
+    asm.fmul_d(11, 11, 9)  # d11 = se_me_k
     asm.str_d(10, 15, 16)  # rec[2] = me_k
     asm.str_d(11, 15, 24)  # rec[3] = se_me_k
 
@@ -741,6 +780,16 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.fmov_d(1, 10)  # me_k
     asm.add_imm(3, SP, 152)
     asm.bl("_gpd_fit_mle")
+
+    # Guard threshold fit convergence: emit NaN for fit/risk fields if unconverged
+    asm.ldr(15, SP, 544)
+    asm.ldr_d(0, SP, 168)  # ll
+    _emit_check_finite_d(asm, 0, "_s3_fit_nan")
+    asm.ldr_d(1, SP, 176)  # grad_norm
+    _emit_check_finite_d(asm, 1, "_s3_fit_nan")
+    asm.ldr_d_lit(2, c_1e_6)
+    asm.fcmp_d(1, 2)
+    asm.b_cond("hi", "_s3_fit_nan")
 
     asm.add_imm(0, SP, 152)
     asm.mov(1, 25)
@@ -803,6 +852,12 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.str_d(0, 15, 96)  # var2
     asm.ldr_d(0, SP, 256)
     asm.str_d(0, 15, 104)  # es2
+    asm.b("_s3_next")
+
+    asm.label("_s3_fit_nan")
+    asm.ldr_d_lit(0, c_nan)
+    for idx in range(4, 14):
+        asm.str_d(0, 15, idx * 8)
     asm.b("_s3_next")
 
     asm.label("_s3_rec_nan")
@@ -877,7 +932,7 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.ldr_d_lit(0, c_ninf)
     asm.str_d(0, SP, 480)  # max_xi = -Inf
 
-    # Store oos_out_ptr in x24 (sorted_all no longer needed!), t in [SP+600 -> wait SP size 608! Use x24=oos_ptr, [SP+600]=t!]
+    # Store oos_out_ptr in x24 (sorted_all no longer needed!), rolling day index t at [SP+600]
     asm.ldr(0, SP, 8)  # n_thresh
     asm.movz(1, THRESH_REC_BYTES)
     asm.mul(0, 0, 1)
@@ -956,6 +1011,15 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.str_d(8, SP, 544)  # temp save u_t
     asm.bl("_gpd_fit_mle")
 
+    # Verify rolling fit converged; emit NaN VaR/ES if non-converged (never silent stalled fit)
+    asm.ldr_d(0, SP, 168)  # ll
+    _emit_check_finite_d(asm, 0, "_s4_fit_unconv")
+    asm.ldr_d(1, SP, 176)  # grad_norm
+    _emit_check_finite_d(asm, 1, "_s4_fit_unconv")
+    asm.ldr_d_lit(2, c_1e_6)
+    asm.fcmp_d(1, 2)
+    asm.b_cond("hi", "_s4_fit_unconv")
+
     # p_ut = n_exc_t / W
     asm.ldr(0, SP, 536)
     asm.ldr(1, SP, 16)
@@ -978,6 +1042,14 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.fmov_d(1, 9)
     asm.ldr_d(2, 19, 56)  # alpha2
     asm.bl("_compute_var_es_ci")
+    asm.b("_s4_track_xi")
+
+    asm.label("_s4_fit_unconv")
+    asm.ldr_d_lit(0, c_nan)
+    asm.str_d(0, SP, 208)
+    asm.str_d(0, SP, 224)
+    asm.str_d(0, SP, 240)
+    asm.str_d(0, SP, 256)
     asm.b("_s4_track_xi")
 
     asm.label("_s4_fallback")
@@ -1011,17 +1083,41 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.fmax_d(1, 1, 0)
     asm.str_d(1, SP, 488)
 
-    # 4b. Rolling Gaussian benchmark via 4-wide NEON moment pass over win_sorted[0..W-1]
+    # 4b. Overflow-safe scaled & median-shifted 4-wide NEON Gaussian moments over win_sorted[0..W-1]
     asm.ldr(0, SP, 528)  # win_sorted
     asm.ldr(1, SP, 16)  # W
-    asm.ldr_q_lit(4, v_zero)  # acc_w0
-    asm.ldr_q_lit(5, v_zero)  # acc_w1
-    asm.ldr_q_lit(6, v_zero)  # acc_w2_0
-    asm.ldr_q_lit(7, v_zero)  # acc_w2_1
+    asm.ldr_d(10, 0, 0)  # lo = win_sorted[0]
+    asm.fabs_d(10, 10)
+    asm.sub_imm(2, 1, 1)
+    asm.ldr_d_reg_lsl3(11, 0, 2)  # hi = win_sorted[W-1]
+    asm.fabs_d(11, 11)
+    asm.fmax_d(14, 10, 11)  # d14 = scale = max(|lo|, |hi|)
+    asm.fcmp_d_zero(14)
+    asm.b_cond("gt", "_s4_norm_nonzero")
+    asm.ldr_d_lit(8, c_zero)  # mu_w = 0
+    asm.ldr_d_lit(9, c_zero)  # sig_w = 0
+    asm.b("_s4_sig_ok")
+
+    asm.label("_s4_norm_nonzero")
+    asm.ldr_d_lit(2, c_one)
+    asm.fdiv_d(10, 2, 14)  # d10 = inv_scale = 1 / scale
+    asm.lsr_imm(2, 1, 1)  # W >> 1
+    asm.ldr_d_reg_lsl3(11, 0, 2)  # median
+    asm.fmul_d(15, 11, 10)  # d15 = c_s = median * inv_scale
+    asm.dup_2d_elem0(2, 10)  # v2 = inv_scale.2d
+    asm.dup_2d_elem0(3, 15)  # v3 = c_s.2d
+    asm.ldr_q_lit(4, v_zero)  # acc_d0
+    asm.ldr_q_lit(5, v_zero)  # acc_d1
+    asm.ldr_q_lit(6, v_zero)  # acc_d2_0
+    asm.ldr_q_lit(7, v_zero)  # acc_d2_1
     asm.lsr_imm(2, 1, 2)  # W / 4
     asm.label("_s4_norm_vec4")
     asm.cbz(2, "_s4_norm_rem")
     asm.ldp_q_post(0, 1, 0, 32)
+    asm.fmul_2d(0, 0, 2)
+    asm.fmul_2d(1, 1, 2)
+    asm.fsub_2d(0, 0, 3)  # d0 in [-2, 2]
+    asm.fsub_2d(1, 1, 3)  # d1 in [-2, 2]
     asm.fadd_2d(4, 4, 0)
     asm.fadd_2d(5, 5, 1)
     asm.fmla_2d(6, 0, 0)
@@ -1032,13 +1128,15 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.label("_s4_norm_rem")
     asm.fadd_2d(4, 4, 5)
     asm.fadd_2d(6, 6, 7)
-    asm.faddp_d(4, 4)  # sum_w
-    asm.faddp_d(6, 6)  # sum_w2
+    asm.faddp_d(4, 4)  # sum_d
+    asm.faddp_d(6, 6)  # sum_d2
     asm.movz(3, 3)
     asm.and_reg(2, 1, 3)  # W & 3
     asm.label("_s4_norm_tail")
     asm.cbz(2, "_s4_norm_calc")
     asm.ldr_d_post(0, 0, 8)
+    asm.fmul_d(0, 0, 10)
+    asm.fsub_d(0, 0, 15)
     asm.fadd_d(4, 4, 0)
     asm.fmadd_d(6, 0, 0, 6)
     asm.sub_imm(2, 2, 1)
@@ -1046,15 +1144,18 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
 
     asm.label("_s4_norm_calc")
     asm.ucvtf_d_x(0, 1)  # W
-    asm.fdiv_d(8, 4, 0)  # d8 = mu_w
-    asm.fmsub_d(6, 8, 4, 6)  # sum_w2 - mu_w * sum_w
+    asm.fdiv_d(0, 4, 0)  # d0 = mu_d
+    asm.fmsub_d(6, 0, 4, 6)  # sum_d2 - mu_d * sum_d
+    asm.fadd_d(8, 15, 0)
+    asm.fmul_d(8, 8, 14)  # d8 = mu_w = (c_s + mu_d) * scale
     asm.sub_imm(2, 1, 1)
     asm.ucvtf_d_x(0, 2)  # W - 1
-    asm.fdiv_d(6, 6, 0)  # var_w
+    asm.fdiv_d(6, 6, 0)  # var_d
     asm.ldr_d_lit(9, c_zero)
     asm.fcmp_d_zero(6)
     asm.b_cond("ls", "_s4_sig_ok")
-    asm.fsqrt_d(9, 6)  # d9 = sig_w
+    asm.fsqrt_d(9, 6)
+    asm.fmul_d(9, 9, 14)  # d9 = sig_w = sqrt(var_d) * scale
     asm.label("_s4_sig_ok")
 
     # Store vars[0..3] at [SP+536..567] and ess[0..3] at [SP+568..599]
@@ -1064,9 +1165,11 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.str_d(0, SP, 544)
     asm.ldr_d(0, SP, 496)  # z1
     asm.fmadd_d(10, 0, 9, 8)  # d10 = norm_var1
+    _emit_check_finite_d(asm, 10, "_err_solver_fail")
     asm.str_d(10, SP, 552)
     asm.ldr_d(0, SP, 504)  # z2
     asm.fmadd_d(11, 0, 9, 8)  # norm_var2
+    _emit_check_finite_d(asm, 11, "_err_solver_fail")
     asm.str_d(11, SP, 560)
 
     asm.ldr_d(0, SP, 224)  # evt es1
@@ -1075,9 +1178,11 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.str_d(0, SP, 576)
     asm.ldr_d(0, SP, 512)  # es_mult1
     asm.fmadd_d(12, 0, 9, 8)  # d12 = norm_es1
+    _emit_check_finite_d(asm, 12, "_err_solver_fail")
     asm.str_d(12, SP, 584)
     asm.ldr_d(0, SP, 520)  # es_mult2
     asm.fmadd_d(13, 0, 9, 8)  # norm_es2
+    _emit_check_finite_d(asm, 13, "_err_solver_fail")
     asm.str_d(13, SP, 592)
 
     # 4c. Out-of-sample evaluation on day W + t (L_day = x[W + t])
@@ -1086,9 +1191,10 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.add(2, 0, 1)  # W + t
     asm.ldr_d_reg_lsl3(8, 21, 2)  # d8 = L_day
 
-    # Update all 4 backtest blocks b = 0..3
+    # Update all 4 backtest blocks b = 0..3 inside hdr_scratch + 400
     asm.movz(9, 0)  # b = 0
-    asm.add_imm(10, 20, 400)  # cur bt_ptr
+    asm.ldr(10, SP, 624)
+    asm.add_imm(10, 10, 400)  # cur bt_ptr in hdr_scratch
     asm.ldr_d_lit(14, c_one)
     asm.movz(15, 0x7FF0, shift=48)
 
@@ -1101,7 +1207,7 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.add_imm(0, SP, 568)
     asm.ldr_d_reg_lsl3(2, 0, 9)  # es_b
 
-    # hit = (L_day > var_b) ? 1 : 0
+    # hit = (L_day > var_b) ? 1 : 0  (ordered FP comparison: NaN VaR -> hit = 0)
     asm.fcmp_d(8, 1)
     asm.cset(11, "gt")  # x11 = hit
     asm.cbz(11, "_s4_bt_nohit")
@@ -1115,7 +1221,6 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.ldr_reg_lsl3(12, 0, 9)  # prev_hit[b]
     asm.str_reg_lsl3(11, 0, 9)  # prev_hit[b] = hit
     asm.tbnz(12, 63, "_s4_bt_sumvar")  # skip on t == 0 (prev_hit == -1)
-    # idx_tr = prev_hit * 2 + hit -> offset = 16 + idx_tr * 8
     asm.lsl_imm(12, 12, 1)
     asm.add(12, 12, 11)
     asm.add_imm(13, 10, 16)
@@ -1131,9 +1236,9 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
 
     # Check if es_b is finite
     asm.fmov_x_d(12, 2)
-    asm.and_reg(12, 12, 15)
-    asm.cmp(12, 15)
-    asm.b_cond("eq", "_s4_bt_infes")
+    asm.and_reg(13, 12, 15)
+    asm.cmp(13, 15)
+    asm.b_cond("eq", "_s4_bt_nonfin_es")
 
     asm.add_imm(0, SP, 400)
     asm.ldr_d_reg_lsl3(3, 0, 9)
@@ -1145,8 +1250,9 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.str_reg_lsl3(12, 0, 9)  # n_es_fin[b]++
 
     asm.cbz(11, "_s4_bt_next")
+    # Acerbi-Szekely guard: if hit && es_b <= 0.0, poison sum_ratio[b] = NaN (never silently 0!)
     asm.fcmp_d_zero(2)
-    asm.b_cond("eq", "_s4_bt_next")
+    asm.b_cond("ls", "_s4_bt_poison_ratio")
     asm.fdiv_d(3, 8, 2)  # L_day / es_b
     asm.add_imm(0, SP, 336)
     asm.ldr_d_reg_lsl3(4, 0, 9)
@@ -1154,10 +1260,21 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.str_d_reg_lsl3(4, 0, 9)
     asm.b("_s4_bt_next")
 
-    asm.label("_s4_bt_infes")
+    asm.label("_s4_bt_nonfin_es")
+    # Distinguish +Inf (infinite GPD mean when xi >= 1: L/+Inf = 0) vs NaN/-Inf (poison ratio)
+    asm.cmp(12, 15)  # exact 0x7FF0000000000000 == +Inf
+    asm.b_cond("ne", "_s4_bt_nonfin_not_pinf")
     asm.ldr_d(0, 10, 104)  # bt->n_inf_es
     asm.fadd_d(0, 0, 14)
     asm.str_d(0, 10, 104)
+    asm.b("_s4_bt_next")
+
+    asm.label("_s4_bt_nonfin_not_pinf")
+    asm.cbz(11, "_s4_bt_next")
+    asm.label("_s4_bt_poison_ratio")
+    asm.ldr_d_lit(4, c_nan)
+    asm.add_imm(0, SP, 336)
+    asm.str_d_reg_lsl3(4, 0, 9)
 
     asm.label("_s4_bt_next")
     asm.add_imm(9, 9, 1)
@@ -1196,10 +1313,11 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.bl("_sliding_window_replace")
     asm.b("_s4_loop")
 
-    # Finalize all 4 backtest summary blocks
+    # Finalize all 4 backtest summary blocks in hdr_scratch
     asm.label("_s4_finalize")
     for b, alpha_off in ((0, 48), (1, 56), (2, 48), (3, 56)):
-        asm.add_imm(0, 20, 400 + b * 144)
+        asm.ldr(0, SP, 624)
+        asm.add_imm(0, 0, 400 + b * 144)
         asm.ldr(1, SP, 40)  # n_oos
         asm.ldr(2, SP, 432 + b * 8)  # n_es_fin[b]
         asm.ldr_d(0, 19, alpha_off)  # alpha
@@ -1208,17 +1326,18 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
         asm.ldr_d(3, SP, 400 + b * 8)  # sum_es_fin[b]
         asm.bl("_finalize_backtest_summary")
         if b < 2:
+            asm.ldr(9, SP, 624)
             asm.ldr_d(0, SP, 464)  # sum_xi
             asm.ldr(1, SP, 40)
             asm.ucvtf_d_x(1, 1)
             asm.fdiv_d(0, 0, 1)  # mean_xi
-            asm.str_d(0, 20, 400 + b * 144 + 112)
+            asm.str_d(0, 9, 400 + b * 144 + 112)
             asm.ldr_d(0, SP, 472)  # min_xi
-            asm.str_d(0, 20, 400 + b * 144 + 120)
+            asm.str_d(0, 9, 400 + b * 144 + 120)
             asm.ldr_d(0, SP, 480)  # max_xi
-            asm.str_d(0, 20, 400 + b * 144 + 128)
+            asm.str_d(0, 9, 400 + b * 144 + 128)
             asm.ldr_d(0, SP, 488)  # max_gn
-            asm.str_d(0, 20, 400 + b * 144 + 136)
+            asm.str_d(0, 9, 400 + b * 144 + 136)
 
     # ======================== STOP COMPUTE TIMER ========================
     asm.label("_stop_timer")
@@ -1236,7 +1355,7 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.udiv(7, 7, 2)  # (rem * 1e9) / freq
     asm.madd(8, 4, 6, 7)  # elapsed_ns
 
-    # Write EVTOUT1 header [0..63]
+    # Pack fixed EVTOUT1 header [0..1023] strictly OUTSIDE compute timer (matching C baselines!)
     asm.mov_imm64(0, out_magic_val)
     asm.str(0, 20, 0)
     asm.movz(0, 1)
@@ -1255,10 +1374,21 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.ldr(0, SP, 64)
     asm.str(0, 20, 56)  # n_exc_main
 
-    # Write output file and exit 0
+    # Copy hdr_scratch[64..1023] -> out_buf[64..1023] in normal EVT mode
+    asm.tbnz(26, 3, "_do_write_out")
+    asm.add_imm(4, 20, 64)
+    asm.ldr(5, SP, 624)
+    asm.add_imm(5, 5, 64)
+    asm.movz(6, 120)  # (1024 - 64) / 8 = 120 doubles
+    _emit_memcpy_q(asm, 4, 5, 6, "hdr_pack")
+
+    # TOCTOU-safe write output file (verifying open fd (st_dev, st_ino) before ftruncate) and exit 0
+    asm.label("_do_write_out")
     asm.mov(0, 27)
     asm.mov(1, 20)
     asm.mov(2, 28)
+    asm.ldr(3, SP, 608)  # in_dev
+    asm.ldr(4, SP, 616)  # in_ino
     asm.bl("_write_file")
     emit_exit(asm, EXIT_OK)
 

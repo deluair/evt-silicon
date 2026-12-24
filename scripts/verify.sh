@@ -45,11 +45,12 @@ if [ -d ".github/workflows" ]; then
     exit 1
 fi
 
-echo "=== Gate 6: Benchmark JSON, Binary Receipt & Visual Consistency Check ==="
+echo "=== Gate 6: Benchmark JSON, Binary Receipt, README Consistency & Visual Audit ==="
 python3 - <<'PY'
 import hashlib, json, pathlib, struct
 
 b = json.loads(pathlib.Path("data/benchmark_results.json").read_text(encoding="utf-8"))
+readme = pathlib.Path("README.md").read_text(encoding="utf-8")
 arm_bin = pathlib.Path("dist/evt_arm64")
 actual_sha = hashlib.sha256(arm_bin.read_bytes()).hexdigest()
 actual_sz = arm_bin.stat().st_size
@@ -83,12 +84,37 @@ assert p["arm64_vs_neon_c_oos_class"] == "A"
 assert p["arm64_vs_scalar_c_oos_class"] == "A"
 assert p["backtest_lr_acerbi_vs_python_class"] in ("A", "B")
 
+# README vs JSON automated receipt consistency check
+oos_start = b["workload"]["ff_oos_start_date"]
+oos_start_iso = f"{oos_start[:4]}-{oos_start[4:6]}-{oos_start[6:8]}"
+assert oos_start_iso in readme, f"README missing OOS start date {oos_start_iso}"
+assert "1929-11-11" not in readme, "README contains stale off-by-one OOS start date 1929-11-11"
+assert actual_sha[:12] in readme, f"README missing binary sha256 prefix {actual_sha[:12]}"
+assert f"{actual_sz:,}" in readme, f"README missing binary size {actual_sz:,}"
+assert f"{b['binary']['instruction_count']:,}" in readme, "README missing instruction_count"
+assert str(b["binary"]["neon_2d_opcode_count"]) in readme, "README missing neon_2d_opcode_count"
+
+ff_b = b["benchmarks"]["ff_100yr_rolling"]
+dan_b = b["benchmarks"]["danish_fire"]
+for expected_tok in (
+    f"{ff_b['arm64']['median_ms']:.2f}",
+    f"{ff_b['neon_c']['median_ms']:.2f}",
+    f"{ff_b['scalar_c']['median_ms']:.2f}",
+    f"{dan_b['arm64']['median_ms']:.3f}",
+    f"{dan_b['neon_c']['median_ms']:.3f}",
+    f"{dan_b['scalar_c']['median_ms']:.3f}",
+    f"{b['ff_results']['decluster']['mean_exceedances_per_cluster']:.2f}",
+    f"{b['ff_results']['decluster']['mean_inclusive_cluster_span_days']:.2f}",
+    f"{b['ff_results']['plot_series']['n_sampled_days']:,}",
+):
+    assert expected_tok in readme, f"README missing measured JSON token: {expected_tok}"
+
 print(
     f"  OK binary={actual_sz:,} B sha256={actual_sha[:12]}... | {png.name} ({w}x{h}, {png.stat().st_size:,} B) | "
     f"ULP(ln={u['ln_2d']['max_ulp']}, log1p={u['log1p_2d']['max_ulp']}, exp={u['exp_2d']['max_ulp']}) | "
     f"Oracle={p['danish_fixed_oracle_class']}/{p['ff_fixed_oracle_class']} "
     f"OOS={p['arm64_vs_neon_c_oos_class']}/{p['arm64_vs_scalar_c_oos_class']} "
-    f"BT={p['backtest_lr_acerbi_vs_python_class']}"
+    f"BT={p['backtest_lr_acerbi_vs_python_class']} | README==JSON OK"
 )
 PY
 

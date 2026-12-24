@@ -287,10 +287,16 @@ static GpdEval gpd_eval_ll_grad_hess(const double *y, size_t n, double xi, doubl
         double inv2 = inv1 * inv1;
         double lp = log1p(t);
         double phi1, phi2, phi3;
-        if (fabs(t) < 1e-3) {
-            phi1 = 1.0 + t * (-0.5 + t * ((1.0 / 3.0) + t * (-0.25 + t * (0.2 + t * (-1.0 / 6.0)))));
-            phi2 = 0.5 + t * ((-2.0 / 3.0) + t * (0.75 + t * (-0.8 + t * ((5.0 / 6.0) + t * (-6.0 / 7.0)))));
-            phi3 = (-2.0 / 3.0) + t * (1.5 + t * (-2.4 + t * ((10.0 / 3.0) + t * ((-30.0 / 7.0) + t * 5.25))));
+        if (fabs(t) < 0.05) {
+            phi1 = 1.0 + t * (-0.5 + t * ((1.0 / 3.0) + t * (-0.25 + t * (0.2 + t * ((-1.0 / 6.0)
+                + t * ((1.0 / 7.0) + t * (-0.125 + t * ((1.0 / 9.0) + t * (-0.1
+                + t * ((1.0 / 11.0) + t * (-1.0 / 12.0)))))))))));
+            phi2 = 0.5 + t * ((-2.0 / 3.0) + t * (0.75 + t * (-0.8 + t * ((5.0 / 6.0) + t * ((-6.0 / 7.0)
+                + t * (0.875 + t * ((-8.0 / 9.0) + t * (0.9 + t * ((-10.0 / 11.0)
+                + t * ((11.0 / 12.0) + t * (-12.0 / 13.0)))))))))));
+            phi3 = (-2.0 / 3.0) + t * (1.5 + t * (-2.4 + t * ((10.0 / 3.0) + t * ((-30.0 / 7.0)
+                + t * (5.25 + t * ((-56.0 / 9.0) + t * (7.2 + t * ((-90.0 / 11.0)
+                + t * ((55.0 / 6.0) + t * ((-132.0 / 13.0) + t * (78.0 / 7.0)))))))))));
         } else {
             double inv_t = 1.0 / t;
             double inv_t2 = inv_t * inv_t;
@@ -406,6 +412,23 @@ static GpdFit gpd_fit_mle(const double *y, double *z_buf, size_t n, double max_y
     GpdEval ev0 = gpd_eval_ll_grad_hess(y, n, 0.0, y_mean);
     double best_ll = ev0.ll;
 
+    /* Helper macro: evaluate Grimshaw candidate root and keep highest log-likelihood */
+#define TRY_GRIMSHAW_CAND(RS, RSL) do { \
+        if ((RSL) > -1.0) { \
+            double _cx = (RSL); \
+            double _cb = (fabs(RS) > 1e-12) ? (max_y * (RSL) / (RS)) : y_mean; \
+            if (_cb > 0.0 && (1.0 + _cx * max_y / _cb) > 0.0) { \
+                GpdEval _evc = gpd_eval_ll_grad_hess(y, n, _cx, _cb); \
+                if (_evc.ll > best_ll) { \
+                    best_ll = _evc.ll; \
+                    best_xi = _cx; \
+                    best_beta = _cb; \
+                } \
+            } \
+        } \
+    } while (0)
+
+    /* Stage 1A: Positive branch (s > 0) -- always explored regardless of sign(d0) */
     if (d0 > 1e-15) {
         double s = 1.0, h = 0.0, hp = 0.0, sl = 0.0;
         profile_eval(z_buf, n, s, &h, &hp, &sl);
@@ -440,19 +463,46 @@ static GpdFit gpd_fit_mle(const double *y, double *z_buf, size_t n, double max_y
                 lo *= 0.25;
             }
         }
-        if (found) {
-            double cand_xi = root_sl;
-            double cand_beta = (fabs(root_s) > 1e-12) ? (max_y * root_sl / root_s) : y_mean;
-            if (cand_beta > 0.0 && (1.0 + cand_xi * max_y / cand_beta) > 0.0) {
-                GpdEval evc = gpd_eval_ll_grad_hess(y, n, cand_xi, cand_beta);
-                if (evc.ll > best_ll) {
-                    best_ll = evc.ll;
-                    best_xi = cand_xi;
-                    best_beta = cand_beta;
+        if (found) TRY_GRIMSHAW_CAND(root_s, root_sl);
+    } else {
+        static const double POS_PROBE[4] = {0.05, 0.25, 1.0, 4.0};
+        for (int p = 0; p < 4; p++) {
+            double sp = POS_PROBE[p], h = 0.0, hp = 0.0, sl = 0.0;
+            profile_eval(z_buf, n, sp, &h, &hp, &sl);
+            if (h > 0.0) {
+                double lo = sp, h_lo = h, hi = sp * 4.0;
+                for (int k = 0; k < 32; k++) {
+                    double h_hi, hp_hi, sl_hi;
+                    profile_eval(z_buf, n, hi, &h_hi, &hp_hi, &sl_hi);
+                    if (h_hi <= 0.0) {
+                        double root_s = 0.0, root_sl = 0.0;
+                        refine_profile_root(z_buf, n, lo, hi, h_lo, h_hi, &root_s, &root_sl);
+                        TRY_GRIMSHAW_CAND(root_s, root_sl);
+                        break;
+                    }
+                    lo = hi;
+                    h_lo = h_hi;
+                    hi *= 4.0;
                 }
+                break;
             }
         }
-    } else if (d0 < -1e-15) {
+    }
+
+    /* Stage 1B: Negative branch (s < 0) -- always explored (full scan if d0<=0 or probe dips <=0) */
+    int do_neg_scan = (d0 <= 1e-15);
+    if (!do_neg_scan) {
+        static const double NEG_PROBE[3] = {-0.98, -0.75, -0.25};
+        for (int p = 0; p < 3; p++) {
+            double h = 0.0, hp = 0.0, sl = 0.0;
+            profile_eval(z_buf, n, NEG_PROBE[p], &h, &hp, &sl);
+            if (h <= 0.0) {
+                do_neg_scan = 1;
+                break;
+            }
+        }
+    }
+    if (do_neg_scan) {
         double prev_s = NEG_GRID[23];
         double prev_h = 0.0, prev_hp = 0.0, prev_sl = 0.0;
         profile_eval(z_buf, n, prev_s, &prev_h, &prev_hp, &prev_sl);
@@ -463,24 +513,13 @@ static GpdFit gpd_fit_mle(const double *y, double *z_buf, size_t n, double max_y
             if (h >= 0.0 && prev_h <= 0.0) {
                 double root_s = 0.0, root_sl = 0.0;
                 refine_profile_root(z_buf, n, s, prev_s, h, prev_h, &root_s, &root_sl);
-                if (root_sl > -1.0) {
-                    double cand_xi = root_sl;
-                    double cand_beta = (fabs(root_s) > 1e-12) ? (max_y * root_sl / root_s) : y_mean;
-                    if (cand_beta > 0.0 && (1.0 + cand_xi * max_y / cand_beta) > 0.0) {
-                        GpdEval evc = gpd_eval_ll_grad_hess(y, n, cand_xi, cand_beta);
-                        if (evc.ll > best_ll) {
-                            best_ll = evc.ll;
-                            best_xi = cand_xi;
-                            best_beta = cand_beta;
-                        }
-                    }
-                    break;
-                }
+                TRY_GRIMSHAW_CAND(root_s, root_sl);
             }
             prev_s = s;
             prev_h = h;
         }
     }
+#undef TRY_GRIMSHAW_CAND
 
     /* Stage 2: Exact 2D Safeguarded Newton-Raphson polish */
     double xi = best_xi;
@@ -563,7 +602,8 @@ static RiskMetrics compute_var_es_ci(
 ) {
     RiskMetrics rm;
     double q_ratio = p_u / (1.0 - alpha);
-    if (q_ratio <= 0.0 || !is_finite_bits(fit->xi) || !is_finite_bits(fit->beta) || fit->beta <= 0.0) {
+    /* Guard: POT only models the tail above threshold u (alpha > 1 - p_u <=> q_ratio > 1.0) */
+    if (q_ratio <= 1.0 || !is_finite_bits(fit->xi) || !is_finite_bits(fit->beta) || fit->beta <= 0.0) {
         rm.var = NAN;
         rm.se_var = NAN;
         rm.es = NAN;
@@ -844,9 +884,25 @@ static void finalize_backtest_summary(
     bt->mean_es = (n_es_fin > 0) ? (sum_es_fin / (double)n_es_fin) : INFINITY;
 }
 
-static int write_all(const char *path, const uint8_t *buf, size_t len) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+static int write_all(const char *path, const uint8_t *buf, size_t len, dev_t in_dev, ino_t in_ino) {
+    /* TOCTOU-safe open: open WITHOUT O_TRUNC, fstat open fd, reject alias, then ftruncate */
+    int fd = open(path, O_WRONLY | O_CREAT, 0644);
     if (fd < 0) return EXIT_OUTPUT_OPEN_OR_ALIAS;
+    struct stat st_out;
+    if (fstat(fd, &st_out) != 0) {
+        close(fd);
+        return EXIT_OUTPUT_OPEN_OR_ALIAS;
+    }
+    if (st_out.st_dev == in_dev && st_out.st_ino == in_ino) {
+        close(fd);
+        return EXIT_OUTPUT_OPEN_OR_ALIAS;
+    }
+    if (S_ISREG(st_out.st_mode)) {
+        if (ftruncate(fd, 0) != 0) {
+            close(fd);
+            return EXIT_OUTPUT_WRITE;
+        }
+    }
     size_t off = 0;
     while (off < len) {
         ssize_t w = write(fd, buf + off, len - off);
@@ -946,7 +1002,7 @@ int main(int argc, char **argv) {
         uint64_t u64s[4] = {ticks, freq, ns, 0ULL};
         memcpy(out_buf + 32, u64s, sizeof(u64s));
 
-        int rc = write_all(out_path, out_buf, out_bytes);
+        int rc = write_all(out_path, out_buf, out_bytes, st_in.st_dev, st_in.st_ino);
         free(out_buf);
         munmap(map, (size_t)fsize);
         return rc;
@@ -1041,17 +1097,20 @@ int main(int argc, char **argv) {
         return EXIT_INSUFFICIENT_EXCEEDANCES;
     }
     double me_main = sum_y / (double)n_exc_main;
+    double inv_m_main = 1.0 / max_y;
+    double me_s = me_main * inv_m_main;
     double ss_me = 0.0;
     for (size_t i = 0; i < n_exc_main; i++) {
-        double d = y_buf[i] - me_main;
+        double d = y_buf[i] * inv_m_main - me_s;
         ss_me += d * d;
     }
-    double se_me_main = sqrt(ss_me / ((double)n_exc_main * (double)(n_exc_main - 1)));
+    double se_me_main = sqrt(ss_me / ((double)n_exc_main * (double)(n_exc_main - 1))) * max_y;
     double p_u_main = (double)n_exc_main / (double)hdr.n_obs;
 
     GpdEval ev_oracle = gpd_eval_ll_grad_hess(y_buf, n_exc_main, hdr.eval_xi, hdr.eval_beta);
     GpdFit main_fit = gpd_fit_mle(y_buf, z_buf, n_exc_main, max_y, me_main);
-    if (!is_finite_bits(main_fit.xi) || !is_finite_bits(main_fit.beta) || main_fit.beta <= 0.0) {
+    if (!is_finite_bits(main_fit.xi) || !is_finite_bits(main_fit.beta) || main_fit.beta <= 0.0 ||
+        !is_finite_bits(main_fit.ll) || !is_finite_bits(main_fit.grad_norm) || main_fit.grad_norm > 1e-6) {
         free(out_buf);
         free(y_buf);
         free(z_buf);
@@ -1120,17 +1179,19 @@ int main(int argc, char **argv) {
         decl_block[11] = decl_pu;
         if (n_cl >= 5 && cl_max_all > 0.0) {
             GpdFit dfit = gpd_fit_mle(y_buf, z_buf, n_cl, cl_max_all, cl_sum / (double)n_cl);
-            RiskMetrics drm1 = compute_var_es_ci(hdr.u_main, decl_pu, hdr.n_obs, &dfit, hdr.alpha1);
-            RiskMetrics drm2 = compute_var_es_ci(hdr.u_main, decl_pu, hdr.n_obs, &dfit, hdr.alpha2);
-            decl_block[2] = dfit.xi;
-            decl_block[3] = dfit.beta;
-            decl_block[4] = dfit.ll;
-            decl_block[5] = dfit.se_xi;
-            decl_block[6] = dfit.se_beta;
-            decl_block[7] = drm1.var;
-            decl_block[8] = drm1.es;
-            decl_block[9] = drm2.var;
-            decl_block[10] = drm2.es;
+            if (is_finite_bits(dfit.ll) && is_finite_bits(dfit.grad_norm) && dfit.grad_norm <= 1e-6) {
+                RiskMetrics drm1 = compute_var_es_ci(hdr.u_main, decl_pu, hdr.n_obs, &dfit, hdr.alpha1);
+                RiskMetrics drm2 = compute_var_es_ci(hdr.u_main, decl_pu, hdr.n_obs, &dfit, hdr.alpha2);
+                decl_block[2] = dfit.xi;
+                decl_block[3] = dfit.beta;
+                decl_block[4] = dfit.ll;
+                decl_block[5] = dfit.se_xi;
+                decl_block[6] = dfit.se_beta;
+                decl_block[7] = drm1.var;
+                decl_block[8] = drm1.es;
+                decl_block[9] = drm2.var;
+                decl_block[10] = drm2.es;
+            }
         }
     }
 
@@ -1157,38 +1218,44 @@ int main(int argc, char **argv) {
                     sum_k += e;
                 }
                 double me_k = sum_k / (double)n_exc_k;
+                double max_yk = y_buf[n_exc_k - 1];
+                double inv_mk = 1.0 / max_yk;
+                double me_ks = me_k * inv_mk;
                 double ss_k = 0.0;
                 for (size_t j = 0; j < n_exc_k; j++) {
-                    double d = y_buf[j] - me_k;
+                    double d = y_buf[j] * inv_mk - me_ks;
                     ss_k += d * d;
                 }
-                double se_me_k = sqrt(ss_k / ((double)n_exc_k * (double)(n_exc_k - 1)));
-                double max_yk = y_buf[n_exc_k - 1];
-                GpdFit fk = gpd_fit_mle(y_buf, z_buf, n_exc_k, max_yk, me_k);
-                double p_uk = (double)n_exc_k / (double)hdr.n_obs;
-                RiskMetrics rk1 = compute_var_es_ci(u_k, p_uk, hdr.n_obs, &fk, hdr.alpha1);
-                RiskMetrics rk2 = compute_var_es_ci(u_k, p_uk, hdr.n_obs, &fk, hdr.alpha2);
-
-                double bstar = fk.beta - fk.xi * u_k;
-                double se_bstar = NAN;
-                if (is_finite_bits(fk.se_xi) && is_finite_bits(fk.se_beta) && is_finite_bits(fk.cov_xi_beta)) {
-                    double vb = fk.se_beta * fk.se_beta
-                        - 2.0 * u_k * fk.cov_xi_beta
-                        + u_k * u_k * fk.se_xi * fk.se_xi;
-                    se_bstar = (vb >= 0.0) ? sqrt(vb) : NAN;
-                }
+                double se_me_k = sqrt(ss_k / ((double)n_exc_k * (double)(n_exc_k - 1))) * max_yk;
                 rec[2] = me_k;
                 rec[3] = se_me_k;
-                rec[4] = fk.xi;
-                rec[5] = fk.se_xi;
-                rec[6] = fk.beta;
-                rec[7] = fk.se_beta;
-                rec[8] = bstar;
-                rec[9] = se_bstar;
-                rec[10] = rk1.var;
-                rec[11] = rk1.es;
-                rec[12] = rk2.var;
-                rec[13] = rk2.es;
+                GpdFit fk = gpd_fit_mle(y_buf, z_buf, n_exc_k, max_yk, me_k);
+                if (is_finite_bits(fk.ll) && is_finite_bits(fk.grad_norm) && fk.grad_norm <= 1e-6) {
+                    double p_uk = (double)n_exc_k / (double)hdr.n_obs;
+                    RiskMetrics rk1 = compute_var_es_ci(u_k, p_uk, hdr.n_obs, &fk, hdr.alpha1);
+                    RiskMetrics rk2 = compute_var_es_ci(u_k, p_uk, hdr.n_obs, &fk, hdr.alpha2);
+
+                    double bstar = fk.beta - fk.xi * u_k;
+                    double se_bstar = NAN;
+                    if (is_finite_bits(fk.se_xi) && is_finite_bits(fk.se_beta) && is_finite_bits(fk.cov_xi_beta)) {
+                        double vb = fk.se_beta * fk.se_beta
+                            - 2.0 * u_k * fk.cov_xi_beta
+                            + u_k * u_k * fk.se_xi * fk.se_xi;
+                        se_bstar = (vb >= 0.0) ? sqrt(vb) : NAN;
+                    }
+                    rec[4] = fk.xi;
+                    rec[5] = fk.se_xi;
+                    rec[6] = fk.beta;
+                    rec[7] = fk.se_beta;
+                    rec[8] = bstar;
+                    rec[9] = se_bstar;
+                    rec[10] = rk1.var;
+                    rec[11] = rk1.es;
+                    rec[12] = rk2.var;
+                    rec[13] = rk2.es;
+                } else {
+                    for (int j = 4; j < (int)THRESH_REC_DOUBLES; j++) rec[j] = NAN;
+                }
             } else {
                 for (int j = 2; j < (int)THRESH_REC_DOUBLES; j++) rec[j] = NAN;
             }
@@ -1239,8 +1306,13 @@ int main(int argc, char **argv) {
             RiskMetrics rt1, rt2;
             if (n_exc_t >= 5 && max_yt > 0.0) {
                 ft = gpd_fit_mle(y_buf, z_buf, n_exc_t, max_yt, sum_yt / (double)n_exc_t);
-                rt1 = compute_var_es_ci(u_t, p_ut, W, &ft, hdr.alpha1);
-                rt2 = compute_var_es_ci(u_t, p_ut, W, &ft, hdr.alpha2);
+                if (is_finite_bits(ft.ll) && is_finite_bits(ft.grad_norm) && ft.grad_norm <= 1e-6) {
+                    rt1 = compute_var_es_ci(u_t, p_ut, W, &ft, hdr.alpha1);
+                    rt2 = compute_var_es_ci(u_t, p_ut, W, &ft, hdr.alpha2);
+                } else {
+                    rt1.var = NAN; rt1.es = NAN; rt1.se_var = NAN; rt1.se_es = NAN;
+                    rt2.var = NAN; rt2.es = NAN; rt2.se_var = NAN; rt2.se_es = NAN;
+                }
             } else {
                 ft.xi = 0.0;
                 ft.beta = (n_exc_t > 0) ? (sum_yt / (double)n_exc_t) : 1e-6;
@@ -1259,21 +1331,40 @@ int main(int argc, char **argv) {
             if (ft.xi > max_xi) max_xi = ft.xi;
             if (ft.grad_norm > max_gn) max_gn = ft.grad_norm;
 
-            /* 4b. Rolling Gaussian benchmark (exact over win_sorted, zero drift) */
-            double sum_w = 0.0, sum_w2 = 0.0;
-            for (size_t j = 0; j < W; j++) {
-                double v = win_sorted[j];
-                sum_w += v;
-                sum_w2 += v * v;
+            /* 4b. Overflow-safe scaled & median-shifted Rolling Gaussian benchmark */
+            double lo_w = fabs(win_sorted[0]);
+            double hi_w = fabs(win_sorted[W - 1U]);
+            double scale_w = (lo_w > hi_w) ? lo_w : hi_w;
+            double mu_w = 0.0, sig_w = 0.0;
+            if (scale_w > 0.0) {
+                double inv_sc = 1.0 / scale_w;
+                double c_s = win_sorted[W >> 1] * inv_sc;
+                double sum_d = 0.0, sum_d2 = 0.0;
+                for (size_t j = 0; j < W; j++) {
+                    double d = win_sorted[j] * inv_sc - c_s;
+                    sum_d += d;
+                    sum_d2 += d * d;
+                }
+                double mu_d = sum_d / (double)W;
+                double var_d = (sum_d2 - mu_d * sum_d) / (double)(W - 1U);
+                mu_w = (c_s + mu_d) * scale_w;
+                sig_w = (var_d > 0.0) ? (sqrt(var_d) * scale_w) : 0.0;
             }
-            double mu_w = sum_w / (double)W;
-            double var_w = (sum_w2 - mu_w * sum_w) / (double)(W - 1U);
-            double sig_w = (var_w > 0.0) ? sqrt(var_w) : 0.0;
 
             double n_var1 = mu_w + z1 * sig_w;
             double n_es1 = mu_w + es_mult1 * sig_w;
             double n_var2 = mu_w + z2 * sig_w;
             double n_es2 = mu_w + es_mult2 * sig_w;
+            if (!is_finite_bits(n_var1) || !is_finite_bits(n_es1) ||
+                !is_finite_bits(n_var2) || !is_finite_bits(n_es2)) {
+                free(out_buf);
+                free(y_buf);
+                free(z_buf);
+                free(sorted_all);
+                free(win_sorted);
+                munmap(map, (size_t)fsize);
+                return EXIT_SOLVER_FAIL;
+            }
 
             /* 4c. Out-of-sample evaluation on day W + t */
             double L_day = x[W + t];
@@ -1294,9 +1385,18 @@ int main(int argc, char **argv) {
                 if (is_finite_bits(ess[b])) {
                     sum_es_fin[b] += ess[b];
                     n_es_fin[b]++;
-                    if (hit && ess[b] != 0.0) sum_ratio[b] += L_day / ess[b];
+                    if (hit) {
+                        if (ess[b] > 0.0) sum_ratio[b] += L_day / ess[b];
+                        else sum_ratio[b] = NAN;
+                    }
                 } else {
-                    bts[b].n_inf_es += 1.0;
+                    uint64_t eb;
+                    memcpy(&eb, &ess[b], sizeof(eb));
+                    if (eb == 0x7FF0000000000000ULL) {
+                        bts[b].n_inf_es += 1.0;
+                    } else if (hit) {
+                        sum_ratio[b] = NAN;
+                    }
                 }
             }
 
@@ -1365,7 +1465,7 @@ int main(int argc, char **argv) {
         memcpy(out_buf + 400 + b * 144, &bts[b], sizeof(BacktestSummary));
     }
 
-    int rc = write_all(out_path, out_buf, out_bytes);
+    int rc = write_all(out_path, out_buf, out_bytes, st_in.st_dev, st_in.st_ino);
     free(out_buf);
     free(y_buf);
     free(z_buf);

@@ -41,13 +41,24 @@ def test_disassembly_neon_and_safety_guards() -> None:
     bad_fp = [ln for ln in lines if forbidden.search(ln)]
     assert not bad_fp, "Forbidden FP instructions found:\n" + "\n".join(bad_fp[:10])
 
-    # Reg-31 / SP / XZR / WZR misuse scan across entire disassembly
-    reg31_bad = re.compile(
-        r"\b(mov\s+[xw]\d+,\s*sp|orr\s+[^,]+,\s*[^,]+,\s*sp|sub\s+[xw]\d+,\s*[xw]\d+,\s*sp|"
-        r"add\s+[xw]\d+,\s*[xw]\d+,\s*[xw]zr|sub\s+[xw]\d+,\s*[xw]\d+,\s*[xw]zr)\b"
+    # Comprehensive Reg-31 / SP / XZR / WZR / WSP misuse scan across entire disassembly:
+    # 1. Explicit xzr/wzr/wsp anywhere in disassembly is banned (use movz rd, #0 for zeroing).
+    # 2. SP may ONLY appear in canonical stack-frame/load/store/addressing instructions.
+    zreg_bad = re.compile(r"\b(xzr|wzr|wsp)\b")
+    sp_tok = re.compile(r"\bsp\b")
+    valid_sp = re.compile(
+        r"\b(sub\s+sp,\s*sp,\s*#|"
+        r"add\s+sp,\s*sp,\s*#|"
+        r"add\s+x\d+,\s*sp,\s*#|"
+        r"(stp|ldp|str|ldr|strb|ldrb|stur|ldur)\s+[^\[]+\[sp(\s*,\s*#-?0x[0-9a-f]+|\s*,\s*#-?\d+)?\]!?)"
     )
-    bad_r31 = [ln for ln in lines if reg31_bad.search(ln)]
-    assert not bad_r31, "Reg-31 / SP / XZR hazards found:\n" + "\n".join(bad_r31[:10])
+    bad_r31: list[str] = []
+    for ln in lines:
+        if zreg_bad.search(ln):
+            bad_r31.append(ln)
+        elif sp_tok.search(ln) and not valid_sp.search(ln):
+            bad_r31.append(ln)
+    assert not bad_r31, "Reg-31 / SP / XZR / WZR / WSP hazards found:\n" + "\n".join(bad_r31[:10])
 
     # Apple platform register x18 / w18 MUST never be touched
     x18_bad = re.compile(r"\b[xw]18\b")
@@ -57,6 +68,14 @@ def test_disassembly_neon_and_safety_guards() -> None:
     # Verify hardware timer instructions present
     assert any("CNTVCT_EL0" in ln for ln in lines), "CNTVCT_EL0 timer read missing"
     assert any("CNTFRQ_EL0" in ln for ln in lines), "CNTFRQ_EL0 frequency read missing"
+
+    # Verify TOCTOU-safe output open (0x201 = O_WRONLY|O_CREAT, NEVER 0x601 = O_TRUNC) + ftruncate (201 = 0xc9)
+    dis_text = "\n".join(lines)
+    assert "#0x601" not in dis_text, "Unsafe O_TRUNC (0x601) found in binary!"
+    assert "#0x201" in dis_text, "Expected O_WRONLY|O_CREAT (0x201) in _write_file"
+    assert "#0xc9" in dis_text, "Expected SYS_ftruncate (201 = 0xc9) in _write_file"
+    # Verify SYS_mmap (197 = 0xc5) -> EXIT_MMAP_FAIL (6) error path is emitted
+    assert "#0xc5" in dis_text and "mov\tx0, #0x6" in dis_text, "SYS_mmap -> exit(6) error guard missing"
 
 
 def test_manifest_pinned_hashes_readonly() -> None:
