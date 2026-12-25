@@ -193,21 +193,57 @@ static inline float64x2_t neon_ln_2d(float64x2_t x) {
     return res;
 }
 
+/* Normal-domain ln(x) for x >= 1e-300 (> 2^-1022, statically non-subnormal) with Even-Odd Split Horner
+ * matching dist/evt_arm64 (eliminates dead subnormal check and vector register spills inside profile_eval). */
+static inline float64x2_t neon_ln_normal_2d(float64x2_t x_norm) {
+    const uint64x2_t magic = vdupq_n_u64(0x3FE6A09E667F3BCDULL);
+    const uint64x2_t mask = vdupq_n_u64(0x000FFFFFFFFFFFFFULL);
+    uint64x2_t u = vsubq_u64(vreinterpretq_u64_f64(x_norm), magic);
+    int64x2_t k = vshrq_n_s64(vreinterpretq_s64_u64(u), 52);
+    float64x2_t m = vreinterpretq_f64_u64(vaddq_u64(vandq_u64(u, mask), magic));
+
+    const float64x2_t one = vdupq_n_f64(1.0);
+    float64x2_t z = vdivq_f64(vsubq_f64(m, one), vaddq_f64(m, one));
+    float64x2_t w = vmulq_f64(z, z);
+    float64x2_t w2 = vmulq_f64(w, w);
+
+    float64x2_t pe = vdupq_n_f64(1.0 / 17.0);
+    float64x2_t po = vdupq_n_f64(1.0 / 19.0);
+    pe = vfmaq_f64(vdupq_n_f64(1.0 / 13.0), pe, w2);
+    po = vfmaq_f64(vdupq_n_f64(1.0 / 15.0), po, w2);
+    pe = vfmaq_f64(vdupq_n_f64(1.0 / 9.0), pe, w2);
+    po = vfmaq_f64(vdupq_n_f64(1.0 / 11.0), po, w2);
+    pe = vfmaq_f64(vdupq_n_f64(1.0 / 5.0), pe, w2);
+    po = vfmaq_f64(vdupq_n_f64(1.0 / 7.0), po, w2);
+    pe = vfmaq_f64(one, pe, w2);
+    po = vfmaq_f64(vdupq_n_f64(1.0 / 3.0), po, w2);
+    float64x2_t p = vfmaq_f64(pe, po, w);
+
+    float64x2_t res = vmulq_f64(vaddq_f64(z, z), p);
+    float64x2_t kf = vcvtq_f64_s64(k);
+    const union { uint64_t u; double d; } ln2_hi_u = { 0x3FE62E42FEFA3800ULL };
+    res = vfmaq_f64(res, kf, vdupq_n_f64(5.497923018708371e-14));
+    res = vfmaq_f64(res, kf, vdupq_n_f64(ln2_hi_u.d));
+    return res;
+}
+
 static inline float64x2_t neon_log1p_small_2d(float64x2_t t) {
     const float64x2_t one = vdupq_n_f64(1.0);
     const float64x2_t two = vdupq_n_f64(2.0);
     float64x2_t s = vdivq_f64(t, vaddq_f64(t, two));
     float64x2_t w = vmulq_f64(s, s);
-    float64x2_t p = vdupq_n_f64(1.0 / 19.0);
-    p = vfmaq_f64(vdupq_n_f64(1.0 / 17.0), p, w);
-    p = vfmaq_f64(vdupq_n_f64(1.0 / 15.0), p, w);
-    p = vfmaq_f64(vdupq_n_f64(1.0 / 13.0), p, w);
-    p = vfmaq_f64(vdupq_n_f64(1.0 / 11.0), p, w);
-    p = vfmaq_f64(vdupq_n_f64(1.0 / 9.0), p, w);
-    p = vfmaq_f64(vdupq_n_f64(1.0 / 7.0), p, w);
-    p = vfmaq_f64(vdupq_n_f64(1.0 / 5.0), p, w);
-    p = vfmaq_f64(vdupq_n_f64(1.0 / 3.0), p, w);
-    p = vfmaq_f64(one, p, w);
+    float64x2_t w2 = vmulq_f64(w, w);
+    float64x2_t pe = vdupq_n_f64(1.0 / 17.0);
+    float64x2_t po = vdupq_n_f64(1.0 / 19.0);
+    pe = vfmaq_f64(vdupq_n_f64(1.0 / 13.0), pe, w2);
+    po = vfmaq_f64(vdupq_n_f64(1.0 / 15.0), po, w2);
+    pe = vfmaq_f64(vdupq_n_f64(1.0 / 9.0), pe, w2);
+    po = vfmaq_f64(vdupq_n_f64(1.0 / 11.0), po, w2);
+    pe = vfmaq_f64(vdupq_n_f64(1.0 / 5.0), pe, w2);
+    po = vfmaq_f64(vdupq_n_f64(1.0 / 7.0), po, w2);
+    pe = vfmaq_f64(one, pe, w2);
+    po = vfmaq_f64(vdupq_n_f64(1.0 / 3.0), po, w2);
+    float64x2_t p = vfmaq_f64(pe, po, w);
     return vmulq_f64(vaddq_f64(s, s), p);
 }
 
@@ -215,7 +251,7 @@ static inline float64x2_t neon_log1p_2d(float64x2_t t) {
     const float64x2_t one = vdupq_n_f64(1.0);
     float64x2_t small_res = neon_log1p_small_2d(t);
     float64x2_t gen_arg = vmaxq_f64(vaddq_f64(one, t), vdupq_n_f64(1e-300));
-    float64x2_t gen_res = neon_ln_2d(gen_arg);
+    float64x2_t gen_res = neon_ln_normal_2d(gen_arg);
     float64x2_t abs_t = vabsq_f64(t);
     uint64x2_t m_small = vcgeq_f64(vdupq_n_f64(0.25), abs_t);
     float64x2_t blended = vbslq_f64(m_small, small_res, gen_res);
@@ -349,7 +385,7 @@ static size_t lower_bound_f64(const double *a, size_t n, double val) {
     return lo;
 }
 
-static void sliding_window_replace(double *win, size_t w, double old_val, double new_val) {
+static void sliding_window_replace(double * restrict win, size_t w, double old_val, double new_val) {
     if (old_val == new_val) return;
     size_t idx_old = lower_bound_f64(win, w, old_val);
     if (idx_old >= w) idx_old = w - 1;
@@ -368,7 +404,7 @@ static void sliding_window_replace(double *win, size_t w, double old_val, double
     }
 }
 
-static GpdEval gpd_eval_ll_grad_hess(const double *y, size_t n, double xi, double beta) {
+static GpdEval gpd_eval_ll_grad_hess(const double * restrict y, size_t n, double xi, double beta) {
     GpdEval out;
     if (beta <= 0.0 || !is_finite_bits(xi) || !is_finite_bits(beta)) {
         out.ll = -INFINITY;
@@ -548,7 +584,10 @@ static GpdEval gpd_eval_ll_grad_hess(const double *y, size_t n, double xi, doubl
     return out;
 }
 
-static void profile_eval(const double *z, size_t n, double s, double *out_h, double *out_hp, double *out_sl) {
+static void profile_eval(
+    const double * restrict z, size_t n, double s,
+    double * restrict out_h, double * restrict out_hp, double * restrict out_sl
+) {
     double sum_sl = 0.0, sum_A = 0.0, sum_B = 0.0;
     double sum_Sp = 0.0, sum_Ap = 0.0;
     double abs_s = fabs(s);
@@ -578,7 +617,20 @@ static void profile_eval(const double *z, size_t n, double s, double *out_h, dou
             acc_Ap = vfmsq_f64(acc_Ap, vz, vinv2);
         }
     } else if (abs_s <= 0.25) {
-        /* Since 0 < z[i] <= 1, |s*z[i]| <= 0.25 is guaranteed: use small-series only */
+        /* Since 0 < z[i] <= 1, |s*z[i]| <= 0.25 is guaranteed: 4-wide (2x unrolled) small-series matching ARM64 */
+        for (; i + 3 < n; i += 4) {
+            float64x2_t vz0 = vld1q_f64(z + i);
+            float64x2_t vz1 = vld1q_f64(z + i + 2);
+            float64x2_t vsz0 = vmulq_f64(vs, vz0);
+            float64x2_t vsz1 = vmulq_f64(vs, vz1);
+            float64x2_t vinv0 = vdivq_f64(vone, vaddq_f64(vone, vsz0));
+            float64x2_t vinv1 = vdivq_f64(vone, vaddq_f64(vone, vsz1));
+            float64x2_t vlp0 = neon_log1p_small_2d(vsz0);
+            float64x2_t vlp1 = neon_log1p_small_2d(vsz1);
+            acc_sl = vaddq_f64(vaddq_f64(acc_sl, vlp0), vlp1);
+            acc_A = vaddq_f64(vaddq_f64(acc_A, vinv0), vinv1);
+            acc_B = vfmaq_f64(vfmaq_f64(acc_B, vinv0, vinv0), vinv1, vinv1);
+        }
         for (; i + 1 < n; i += 2) {
             float64x2_t vz = vld1q_f64(z + i);
             float64x2_t vsz = vmulq_f64(vs, vz);
@@ -666,7 +718,9 @@ static void refine_profile_root(
     *out_sl = sl;
 }
 
-static GpdFit gpd_fit_mle(const double *y, double *z_buf, size_t n, double max_y, double y_mean) {
+static GpdFit gpd_fit_mle(
+    const double * restrict y, double * restrict z_buf, size_t n, double max_y, double y_mean
+) {
     static const double NEG_GRID[24] = {
         -0.9999999, -0.999999, -0.99999, -0.9999, -0.999, -0.99,
         -0.97, -0.94, -0.90, -0.85, -0.78, -0.70, -0.60, -0.50, -0.40, -0.30,
@@ -1627,14 +1681,18 @@ int main(int argc, char **argv) {
 #if defined(__aarch64__)
                 float64x2_t vinv = vdupq_n_f64(inv_sc);
                 float64x2_t vcs = vdupq_n_f64(c_s);
-                float64x2_t acc_d = vdupq_n_f64(0.0), acc_d2 = vdupq_n_f64(0.0);
-                for (; j + 1 < W; j += 2) {
-                    float64x2_t vd = vsubq_f64(vmulq_f64(vld1q_f64(win_sorted + j), vinv), vcs);
-                    acc_d = vaddq_f64(acc_d, vd);
-                    acc_d2 = vfmaq_f64(acc_d2, vd, vd);
+                float64x2_t acc_d0 = vdupq_n_f64(0.0), acc_d1 = vdupq_n_f64(0.0);
+                float64x2_t acc_d2_0 = vdupq_n_f64(0.0), acc_d2_1 = vdupq_n_f64(0.0);
+                for (; j + 3 < W; j += 4) {
+                    float64x2_t vd0 = vsubq_f64(vmulq_f64(vld1q_f64(win_sorted + j), vinv), vcs);
+                    float64x2_t vd1 = vsubq_f64(vmulq_f64(vld1q_f64(win_sorted + j + 2), vinv), vcs);
+                    acc_d0 = vaddq_f64(acc_d0, vd0);
+                    acc_d1 = vaddq_f64(acc_d1, vd1);
+                    acc_d2_0 = vfmaq_f64(acc_d2_0, vd0, vd0);
+                    acc_d2_1 = vfmaq_f64(acc_d2_1, vd1, vd1);
                 }
-                sum_d = vaddvq_f64(acc_d);
-                sum_d2 = vaddvq_f64(acc_d2);
+                sum_d = vaddvq_f64(vaddq_f64(acc_d0, acc_d1));
+                sum_d2 = vaddvq_f64(vaddq_f64(acc_d2_0, acc_d2_1));
 #endif
                 for (; j < W; j++) {
                     double d = win_sorted[j] * inv_sc - c_s;

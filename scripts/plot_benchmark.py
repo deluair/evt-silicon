@@ -308,9 +308,10 @@ def main() -> None:
         pad=8,
     )
     arm_ms = meds[0]
+    min_ms = min(meds)
     for idx, (bar, m) in enumerate(zip(bars, meds)):
         if idx == 0:
-            tag = "1.00x (fastest)"
+            tag = "1.00x fastest" if m <= min_ms else "1.00x baseline"
         elif m < arm_ms:
             tag = f"{arm_ms / m:.2f}x faster"
         else:

@@ -99,7 +99,6 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     c_nan = asm.add_u64_const("_m_nan", 0x7FF8000000000000)
     c_pinf = asm.add_u64_const("_m_pinf", 0x7FF0000000000000)
     c_ninf = asm.add_u64_const("_m_ninf", 0xFFF0000000000000)
-    v_zero = asm.add_f64x2_const("_m_vzero", 0.0)
     in_magic_val = int.from_bytes(b"EVT1\x00\x00\x00\x00", "little")
     out_magic_val = int.from_bytes(b"EVTOUT1\x00", "little")
 
@@ -717,16 +716,16 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.add(0, 24, 13, shift_lsl=3)  # src
     asm.mov(1, 22)  # dst y_buf
     asm.dup_2d_elem0(2, 8)  # v2 = u_k.2d
-    asm.ldr_q_lit(3, v_zero)  # vsum
+    asm.movi_2d_zero(3)  # vsum
     asm.lsr_imm(2, 14, 1)
-    asm.label("_s3_ext_vec")
     asm.cbz(2, "_s3_ext_tail")
+    asm.label("_s3_ext_vec")
     asm.ldr_q_post(0, 0, 16)
     asm.fsub_2d(0, 0, 2)
     asm.str_q_post(0, 1, 16)
     asm.fadd_2d(3, 3, 0)
-    asm.sub_imm(2, 2, 1)
-    asm.b("_s3_ext_vec")
+    asm.subs_imm(2, 2, 1)
+    asm.b_cond("ne", "_s3_ext_vec")
     asm.label("_s3_ext_tail")
     asm.faddp_d(3, 3)  # sum_k
     asm.movz(3, 1)
@@ -970,16 +969,16 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.add(0, 11, 14, shift_lsl=3)  # src = &win_sorted[s_idx]
     asm.mov(1, 22)  # dst = y_buf
     asm.dup_2d_elem0(2, 8)  # u_t.2d
-    asm.ldr_q_lit(3, v_zero)  # vsum
+    asm.movi_2d_zero(3)  # vsum
     asm.lsr_imm(2, 15, 1)
-    asm.label("_s4_ext_vec")
     asm.cbz(2, "_s4_ext_tail")
+    asm.label("_s4_ext_vec")
     asm.ldr_q_post(0, 0, 16)
     asm.fsub_2d(0, 0, 2)
     asm.str_q_post(0, 1, 16)
     asm.fadd_2d(3, 3, 0)
-    asm.sub_imm(2, 2, 1)
-    asm.b("_s4_ext_vec")
+    asm.subs_imm(2, 2, 1)
+    asm.b_cond("ne", "_s4_ext_vec")
     asm.label("_s4_ext_tail")
     asm.faddp_d(3, 3)  # sum_yt
     asm.movz(3, 1)
@@ -1106,13 +1105,13 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.fmul_d(15, 11, 10)  # d15 = c_s = median * inv_scale
     asm.dup_2d_elem0(2, 10)  # v2 = inv_scale.2d
     asm.dup_2d_elem0(3, 15)  # v3 = c_s.2d
-    asm.ldr_q_lit(4, v_zero)  # acc_d0
-    asm.ldr_q_lit(5, v_zero)  # acc_d1
-    asm.ldr_q_lit(6, v_zero)  # acc_d2_0
-    asm.ldr_q_lit(7, v_zero)  # acc_d2_1
+    asm.movi_2d_zero(4)  # acc_d0
+    asm.movi_2d_zero(5)  # acc_d1
+    asm.movi_2d_zero(6)  # acc_d2_0
+    asm.movi_2d_zero(7)  # acc_d2_1
     asm.lsr_imm(2, 1, 2)  # W / 4
-    asm.label("_s4_norm_vec4")
     asm.cbz(2, "_s4_norm_rem")
+    asm.label("_s4_norm_vec4")
     asm.ldp_q_post(0, 1, 0, 32)
     asm.fmul_2d(0, 0, 2)
     asm.fmul_2d(1, 1, 2)
@@ -1122,8 +1121,8 @@ def build_evt_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.fadd_2d(5, 5, 1)
     asm.fmla_2d(6, 0, 0)
     asm.fmla_2d(7, 1, 1)
-    asm.sub_imm(2, 2, 1)
-    asm.b("_s4_norm_vec4")
+    asm.subs_imm(2, 2, 1)
+    asm.b_cond("ne", "_s4_norm_vec4")
 
     asm.label("_s4_norm_rem")
     asm.fadd_2d(4, 4, 5)

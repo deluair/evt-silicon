@@ -302,6 +302,11 @@ class Arm64Asm:
         cc = COND[cond.lower()]
         self.emit(0x9A800000 | (_check_reg(rm) << 16) | (cc << 12) | (_check_reg(rn) << 5) | _check_reg(rd))
 
+    def csinc(self, rd: int, rn: int, rm: int, cond: str) -> None:
+        """CSINC Xd, Xn, Xm, cond (Xd = cond ? Xn : Xm + 1)."""
+        cc = COND[cond.lower()]
+        self.emit(0x9A800400 | (_check_reg(rm) << 16) | (cc << 12) | (_check_reg(rn) << 5) | _check_reg(rd))
+
     # ---------------- Memory (Integer, FP64 Scalar, NEON 128-bit Q) ----------------
 
     def ldr(self, rt: int, rn: int, imm_bytes: int = 0) -> None:
@@ -716,6 +721,11 @@ class Arm64Asm:
     def fcmp_d_zero(self, dn: int) -> None:
         self.emit(0x1E602008 | (_check_reg(dn) << 5))
 
+    def fcsel_d(self, dd: int, dn: int, dm: int, cond: str) -> None:
+        """FCSEL Dd, Dn, Dm, cond (Dd = cond ? Dn : Dm)."""
+        cc = COND[cond.lower()]
+        self.emit(0x1E600C00 | (_check_reg(dm) << 16) | (cc << 12) | (_check_reg(dn) << 5) | _check_reg(dd))
+
     def fcvtps_x_d(self, xd: int, dn: int) -> None:
         """FCVTPS Xd, Dn (FP64 -> signed 64-bit int, ceil toward +inf)."""
         self.emit(0x9E680000 | (_check_reg(dn) << 5) | _check_reg(xd))
@@ -784,6 +794,10 @@ class Arm64Asm:
         abc = (imm8 >> 5) & 0x7
         defgh = imm8 & 0x1F
         self.emit(0x4F00E400 | (abc << 16) | (defgh << 5) | _check_reg(vd))
+
+    def movi_2d_zero(self, vd: int) -> None:
+        """MOVI Vd.2D, #0 (zero-latency register-rename 128-bit vector zeroing)."""
+        self.emit(0x6F00E400 | _check_reg(vd))
 
     def dup_v8h_gp(self, vd: int, rn: int) -> None:
         """DUP Vd.8H, Wn (broadcast 16-bit GP value across 8 int16 lanes)."""

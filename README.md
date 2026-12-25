@@ -7,8 +7,8 @@
 `dist/evt_arm64` is a **33,142-byte** standalone macOS ARM64 Mach-O executable emitted directly from raw 32-bit AArch64/NEON instruction words in Python (`silicon/build_evt.py`) — **zero C compiler, zero assembler, zero linker, zero `libc`/`libm` imports** (`nm -u` exits 0 with empty output; direct XNU `svc #0x80` syscalls and inline SHA-256 `LC_CODE_SIGNATURE`).
 
 Across **two canonical primary-source benchmarks** (zero mock data):
-1. **Danish Fire Insurance Claims (`n = 2,167`, 1980–1990, McNeil 1997 / Embrechts-Klüppelberg-Mikosch):** Reproduces McNeil's exact $u = 10\text{M DKK}$ GPD MLE ($\hat{\xi} = 0.4970 \pm 0.1363$, $\hat{\beta} = 6.9755$, $\ell = -374.892990$, $\|\nabla_{(\xi,\ln\beta)}\ell\|_2 = 3.60 \times 10^{-14}$), asymmetric fixed-$\hat{p}_u$ Profile-Likelihood 95% CIs (`VaR 99% = 27.29M [23.28M, 33.21M]`, `VaR 99.5% = 40.17M [32.46M, 54.63M]`), `ES 99% = 58.24M`, `ES 99.5% = 83.85M`, runs declustering ($\hat{\theta} = 0.7706$), and a 50-threshold stability & mean-excess sweep (`P80`–`P98`) in **1.23 ms** on Apple M5.
-2. **Kenneth R. French Daily US Market Factor `Mkt-RF` (`1926-07-01` to `2026-10-30`, `T = 26,360` trading days):** Runs the full-sample P90 POT fit + Profile-Likelihood CIs + runs declustering ($\hat{\theta} = 0.3931$, 1,030 clusters across 2,620 exceedances) + 50-threshold stability sweep + a **25,360-day rolling out-of-sample daily backtest** (`1929-11-12` to `2026-10-30`, `W = 1,000`-day trailing window, zero look-ahead bias, `25,412` total GPD fits with two-sign Grimshaw search + daily Rolling Gaussian benchmark + Kupiec `LR_uc`, Christoffersen `LR_ind`/`LR_cc`, and Acerbi-Szekely `Z1`/`Z2`) in **150.40 ms** (`168,963 fits/sec`) — **1.02x faster** than matched NEON-intrinsics C (`153.21 ms`, identical `|s|` fast-path dispatch & aligned timers), **1.65x faster** than Scalar-C (`248.64 ms`), and **462.7x faster** than independent Python `scipy.stats.genpareto.fit` (`69,594.9 ms`, 25,411 fits-only without declustering/CIs/backtests).
+1. **Danish Fire Insurance Claims (`n = 2,167`, 1980–1990, McNeil 1997 / Embrechts-Klüppelberg-Mikosch):** Reproduces McNeil's exact $u = 10\text{M DKK}$ GPD MLE ($\hat{\xi} = 0.4970 \pm 0.1363$, $\hat{\beta} = 6.9755$, $\ell = -374.892990$, $\|\nabla_{(\xi,\ln\beta)}\ell\|_2 = 3.60 \times 10^{-14}$), asymmetric fixed-$\hat{p}_u$ Profile-Likelihood 95% CIs (`VaR 99% = 27.29M [23.28M, 33.21M]`, `VaR 99.5% = 40.17M [32.46M, 54.63M]`), `ES 99% = 58.24M`, `ES 99.5% = 83.85M`, runs declustering ($\hat{\theta} = 0.7706$), and a 50-threshold stability & mean-excess sweep (`P80`–`P98`) in **1.14 ms** on Apple M5 Max.
+2. **Kenneth R. French Daily US Market Factor `Mkt-RF` (`1926-07-01` to `2026-10-30`, `T = 26,360` trading days):** Runs the full-sample P90 POT fit + Profile-Likelihood CIs + runs declustering ($\hat{\theta} = 0.3931$, 1,030 clusters across 2,620 exceedances) + 50-threshold stability sweep + a **25,360-day rolling out-of-sample daily backtest** (`1929-11-12` to `2026-10-30`, `W = 1,000`-day trailing window, zero look-ahead bias, `25,412` total GPD fits with two-sign Grimshaw search + daily Rolling Gaussian benchmark + Kupiec `LR_uc`, Christoffersen `LR_ind`/`LR_cc`, and Acerbi-Szekely `Z1`/`Z2`) in **142.35 ms** (`178,523 fits/sec`) — a **0.993x statistical tie** (`142.35 ms` vs `141.37 ms`, means `140.84` vs `140.98 ms`) against symmetrically matched strict-IEEE-754 NEON-intrinsics C (`-O3 -mcpu=native`, zero `-ffast-math`), **1.74x faster** than Scalar-C (`247.90 ms`), and **449.6x faster** than independent Python `scipy.stats.genpareto.fit` (`64,000.2 ms`, 25,411 fits-only without declustering/CIs/backtests).
 
 ![evt-silicon benchmark](assets/evt_benchmark.png)
 
@@ -59,7 +59,7 @@ On each out-of-sample day $t = W, \dots, T-1$ ($W = 1,000$ trailing days, $N_{\t
 
 ## Verified ARM64+NEON Machine Code (`otool -tvj dist/evt_arm64`)
 
-`dist/evt_arm64` contains **3,816** raw 32-bit instructions: **`15,264 B`** `__text` + **`2,720 B`** `__const` = **`17,984 B`** payload (**`33,142 B`** signed Mach-O file including 16 KiB segment page alignment and inline SHA-256 `LC_CODE_SIGNATURE`; SHA-256 `b4baaf53b9a0...`). It emits **341** genuine 128-bit NEON `.2d` vector opcodes (`fmla.2d`, `fmls.2d`, `fadd.2d`, `fsub.2d`, `fmul.2d`, `fdiv.2d`, `fabs.2d`, `fcmge.2d`, `fcmgt.2d`, `bsl.16b`, `sshr.2d`, `shl.2d`, `scvtf.2d`, `frintn.2d`, `fcvtns.2d`, `dup.2d`, `faddp.2d`). Verbatim `otool -tvj` excerpt from `_exp_2d`, `_ln_2d`, `_log1p_2d`, `_gpd_eval_ll_grad_hess`, and hardware timing:
+`dist/evt_arm64` contains **3,860** raw 32-bit instructions: **`15,440 B`** `__text` + **`2,736 B`** `__const` = **`18,176 B`** payload (**`33,142 B`** signed Mach-O file including 16 KiB segment page alignment and inline SHA-256 `LC_CODE_SIGNATURE`; SHA-256 `7af8f7c4d55a...`). It emits **392** genuine 128-bit NEON `.2d` vector opcodes (`fmla.2d`, `fmls.2d`, `fadd.2d`, `fsub.2d`, `fmul.2d`, `fdiv.2d`, `fabs.2d`, `fcmge.2d`, `fcmgt.2d`, `bsl.16b`, `movi.2d`, `sshr.2d`, `shl.2d`, `scvtf.2d`, `frintn.2d`, `fcvtns.2d`, `dup.2d`, `faddp.2d`). Verbatim `otool -tvj` excerpt from `_exp_2d`, `_ln_2d`, `_log1p_2d`, `_lower_bound_f64`, `_gpd_eval_ll_grad_hess`, and hardware timing:
 
 | Address | Raw Hex | Disassembled ARM64+NEON Instruction | Role |
 | :--- | :--- | :--- | :--- |
@@ -67,11 +67,13 @@ On each out-of-sample day $t = W, \dots, T-1$ ($W = 1,000$ trailing days, $N_{\t
 | `0x1000028ec` | `6ee0e425` | `fcmgt.2d v5, v1, v0` | Branchless subnormal mask ($x < 2^{-1022}$) for $2^{54}$ scaling in `ln_2d` |
 | `0x10000291c` | `4f4c0464` | `sshr.2d v4, v3, #0x34` | Extract signed IEEE-754 exponent $k$ for `ln_2d` |
 | `0x100002948` | `4e61cc43` | `fmla.2d v3, v2, v1` | Degree-19 odd Taylor Horner step (`1 + w*(1/3 + ...)`) |
-| `0x100002a2c` | `4ee0f8e1` | `fabs.2d v1, v7` | $|t|$ for cancellation-free `log1p_2d` regime blend |
-| `0x100002a38` | `6e601d02` | `bsl.16b v2, v8, v0` | Branch-free select: $s = t/(2+t)$ series vs `ln_2d(1+t)` |
-| `0x100002a44` | `6e621ce0` | `bsl.16b v0, v7, v2` | Subnormal-safe tiny-$|t| < 10^{-16}$ exact identity ($\ln(1+t) = t$) |
-| `0x100002f1c` | `6ee0e77d` | `fcmgt.2d v29, v27, v0` | Smooth $|t| < 0.05$ mask for degree-11 GPD `phi1/phi2/phi3` |
-| `0x100002f24` | `6e6b1f21` | `bsl.16b v1, v25, v11` | Safe denominator `t_safe = (small ? 1.0 : t)` |
+| `0x100002abc` | `4ee0f8e1` | `fabs.2d v1, v7` | $|t|$ for cancellation-free leaf `log1p_2d` regime blend |
+| `0x100002ac8` | `6e601d02` | `bsl.16b v2, v8, v0` | Branch-free select: $s = t/(2+t)$ series vs inline normal `ln(1+t)` |
+| `0x100002ad4` | `6e621ce0` | `bsl.16b v0, v7, v2` | Subnormal-safe tiny-$|t| < 10^{-16}$ exact identity ($\ln(1+t) = t$) |
+| `0x100002da8` | `9a844063` | `csel x3, x3, x4, mi` | Branchless binary search bound update in `_lower_bound_f64` |
+| `0x100002f10` | `6f00e410` | `movi.2d v16, #0000000000000000` | Zero-latency register-rename accumulator zeroing |
+| `0x100002f8c` | `6ee0e77d` | `fcmgt.2d v29, v27, v0` | Smooth $|t| < 0.05$ mask for degree-11 GPD `phi1/phi2/phi3` |
+| `0x100002f94` | `6e6b1f21` | `bsl.16b v1, v25, v11` | Safe denominator `t_safe = (small ? 1.0 : t)` |
 | `0x1000022d0` | `d53be041` | `mrs x1, CNTVCT_EL0` | Hardware virtual timer counter read |
 | `0x1000022d4` | `d53be002` | `mrs x2, CNTFRQ_EL0` | Live counter frequency read (`24 MHz` vs `1 GHz` SDK) |
 
@@ -82,7 +84,7 @@ Measured directly on the shipped `dist/evt_arm64` binary against IEEE-754 `math.
 | NEON Routine | Points Tested | Max ULP Error | Max Relative Error |
 | :--- | ---: | ---: | ---: |
 | `_ln_2d` | 7,018 | **2 ULP** | `3.95e-16` |
-| `_log1p_2d` | 9,076 | **3 ULP** | `4.39e-16` |
+| `_log1p_2d` | 9,076 | **3 ULP** | `5.07e-16` |
 | `_exp_2d` | 9,267 | **2 ULP** | `3.14e-16` |
 
 **Mach-O & Timer Notes:**
@@ -91,27 +93,27 @@ Measured directly on the shipped `dist/evt_arm64` binary against IEEE-754 `math.
 
 ---
 
-## Benchmarks & FP64 Parity (Apple M5)
+## Benchmarks & FP64 Parity (Apple M5 Max)
 
-All native benchmarks run **15 interleaved equal-rep trials** (rotating engine order on every rep after **6 warm-up passes**) with **100% matched algorithms** (identical two-sign Grimshaw search, identical 3-regime `|s|` fast-path dispatch in ARM64 and NEON-C, identical binary payloads, and identically aligned compute-only `CNTVCT_EL0` timer boundaries excluding allocations and fixed-header packing). Python runs with `OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `VECLIB_MAXIMUM_THREADS=1`.
+All native benchmarks run **15 interleaved equal-rep trials** (rotating engine order on every rep after **6 warm-up passes**) with **100% matched algorithms** (identical two-sign Grimshaw search, identical 3-regime `|s|` fast-path dispatch, matched normal-domain Even-Odd Split Horner `log1p`, matched 4-wide loops, strict IEEE-754 `-O3 -mcpu=native` with zero `-ffast-math`, identical binary payloads, and identically aligned compute-only `CNTVCT_EL0` timer boundaries excluding allocations and fixed-header packing). Python runs with `OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `VECLIB_MAXIMUM_THREADS=1`.
 
 ### Workload A: Kenneth French 100-Year Rolling Backtest (`25,412` GPD fits: `25,360` rolling + `50` thresholds + main + decluster)
 
 | Engine | Workload Scope | Median (ms) | Mean (ms) | Stdev (ms) | Throughput (fits/s) | Relative to ARM64 | Binary Size | `.2d` Ops | Reps |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Raw ARM64+NEON** (`dist/evt_arm64`, 0 libc) | Full (`25,412` fits + decluster + CIs + 4 backtests) | **150.40** | 150.84 | 1.12 | **168,963** | **1.00x (fastest)** | **33,142 B** | 341 | 15 |
-| **NEON-Intrinsics C** (`-O3 -mcpu=native`) | Full (`25,412` fits + decluster + CIs + 4 backtests) | 153.21 | 154.30 | 2.14 | 165,865 | 1.02x slower | 51,512 B | 859 | 15 |
-| **Scalar-C** (`-O3 -fno-tree-vectorize`) | Full (`25,412` fits + decluster + CIs + 4 backtests) | 248.64 | 250.55 | 4.64 | 102,205 | 1.65x slower | 51,336 B | 123 | 15 |
-| **Python SciPy** (`scipy.stats.genpareto.fit`) | Fits-only (`25,411` fits, no decluster/VaR/ES/CIs/BT) | 69,594.91 | 69,594.91 | — | 365 | 462.73x slower | — | — | 1 |
+| **NEON-Intrinsics C** (`-O3 -mcpu=native`, strict IEEE-754) | Full (`25,412` fits + decluster + CIs + 4 backtests) | **141.37** | 140.98 | 1.68 | **179,755** | **0.993x (1.01x faster, tie)** | 51,512 B | 949 | 15 |
+| **Raw ARM64+NEON** (`dist/evt_arm64`, 0 libc) | Full (`25,412` fits + decluster + CIs + 4 backtests) | 142.35 | **140.84** | 1.81 | 178,523 | 1.000x (baseline) | **33,142 B** | 392 | 15 |
+| **Scalar-C** (`-O3 -fno-tree-vectorize -mcpu=native`) | Full (`25,412` fits + decluster + CIs + 4 backtests) | 247.90 | 251.65 | 13.06 | 102,510 | 1.74x slower | 51,336 B | 123 | 15 |
+| **Python SciPy** (`scipy.stats.genpareto.fit`) | Fits-only (`25,411` fits, no decluster/VaR/ES/CIs/BT) | 64,000.21 | 64,000.21 | — | 397 | 449.61x slower | — | — | 1 |
 
 ### Workload B: Danish Fire Insurance (`n = 2,167`, `u = 10`, `50` thresholds + decluster + Profile-Likelihood CIs)
 
 | Engine | Workload Scope | Median (ms) | Mean (ms) | Stdev (ms) | Relative to ARM64 | Reps |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **NEON-Intrinsics C** (`-O3 -mcpu=native`) | Full (`52` fits + decluster + Profile CIs) | **1.148** | 1.151 | 0.008 | **1.07x faster** | 15 |
-| **Raw ARM64+NEON** (`dist/evt_arm64`) | Full (`52` fits + decluster + Profile CIs) | 1.233 | 1.235 | 0.008 | 1.00x (baseline) | 15 |
-| **Scalar-C** (`-O3 -fno-tree-vectorize`) | Full (`52` fits + decluster + Profile CIs) | 1.479 | 1.485 | 0.013 | 1.20x slower | 15 |
-| **Python SciPy** (`scipy.stats.genpareto.fit`) | Fits-only (`51` fits, no decluster/CIs) | 118.329 | 118.256 | 0.636 | 95.99x slower | 3 |
+| **NEON-Intrinsics C** (`-O3 -mcpu=native`) | Full (`52` fits + decluster + Profile CIs) | **1.112** | 1.099 | 0.025 | **1.03x faster** | 15 |
+| **Raw ARM64+NEON** (`dist/evt_arm64`) | Full (`52` fits + decluster + Profile CIs) | 1.141 | 1.124 | 0.027 | 1.00x (baseline) | 15 |
+| **Scalar-C** (`-O3 -fno-tree-vectorize -mcpu=native`) | Full (`52` fits + decluster + Profile CIs) | 1.540 | 1.519 | 0.032 | 1.35x slower | 15 |
+| **Python SciPy** (`scipy.stats.genpareto.fit`) | Fits-only (`51` fits, no decluster/CIs) | 113.290 | 113.912 | 1.293 | 99.31x slower | 3 |
 
 ### Dynamically Computed FP64 Parity Audit (`data/benchmark_results.json`, Strict NaN/Inf Mask Check First)
 
@@ -122,7 +124,7 @@ All native benchmarks run **15 interleaved equal-rep trials** (rotating engine o
 | Danish GPD MLE $(\hat{\xi}, \hat{\beta}, \ell)$ | Independent SciPy `genpareto.fit` + BFGS polish | `6.22e-15` (abs) | **A** (`< 1e-13`) |
 | Ken French GPD MLE $(\hat{\xi}, \hat{\beta}, \ell)$ | Independent SciPy `genpareto.fit` + BFGS polish | `1.09e-11` (abs on $\ell$; `1.99e-13` rel) | **B** (`< 1e-10`) |
 | 25,360-Day OOS Series (`202,880` values) | Matched NEON-C / Scalar-C | `2.64e-14` / `3.01e-14` | **A** (`< 1e-13`) |
-| 50-Threshold Stability Sweep | Matched NEON-C | `3.58e-15` | **A** (`< 1e-13`) |
+| 50-Threshold Stability Sweep | Matched NEON-C | `3.00e-15` | **A** (`< 1e-13`) |
 | All 4 Backtests (`evt`/`norm` at 99% & 99.5%) LR & Acerbi | Independent Python analytical oracle | `9.09e-13` (abs; `1.94e-15` rel on `468.07`) | **B** (`< 1e-10`) |
 
 ---
@@ -169,7 +171,7 @@ python3 scripts/plot_benchmark.py
 ## Scope, Limitations & Where We Lose
 
 1. **Unconditional Raw-Return POT-GPD Fails Regulatory Backtests (Volatility Clustering):** Unconditional POT assumes i.i.d. exceedances. As our own empirical backtest demonstrates plainly on 100 years of `Mkt-RF`, raw-return POT-GPD **is rejected** by Kupiec POF ($p = 1.1 \times 10^{-3}$ at 99%, $p = 2.5 \times 10^{-5}$ at 99.5%), Christoffersen independence ($\text{LR}_{\text{ind}} = 73.13$, $p = 1.2 \times 10^{-17}$), and conditional coverage ($\text{LR}_{\text{cc}} = 83.78$, $p = 6.4 \times 10^{-19}$), mirroring strong cluster dependence ($\hat{\theta} = 0.3931$, 4.74-day mean inclusive span). For production financial risk desks, unconditional POT must be combined with **McNeil & Frey (2000) two-stage GARCH-EVT** (filtering returns via AR(1)-GARCH(1,1) first, then applying POT-GPD to standardized i.i.d. innovations $z_t = \epsilon_t / \sigma_t$). Additionally, Acerbi-Szekely $Z_1$ and $Z_2$ are reported without analytic p-values.
-2. **Where NEON-C Beats Raw ARM64 (Small Static Workload) & Matched Large-Workload Margin:** Once both ARM64 and NEON-C share the exact same 3-regime `|s|` fast-path dispatch, two-sign Grimshaw search, and aligned timer boundaries, Raw ARM64+NEON beats Apple `clang-21 -O3 -mcpu=native` NEON-C by **1.02x** (`150.40 ms` vs `153.21 ms`) on the 25,412-fit Ken French rolling workload via 4-wide unrolled `_profile_eval` and overlapped NEON divides/Even-Odd Split Horner chains. On the smaller Danish Fire static workload (`1.233 ms` ARM64 vs `1.148 ms` NEON-C), `clang` wins by **1.07x** because runtime is dominated by the 40-step Profile-Likelihood CI bisection inside `_gpd_eval_ll_grad_hess` where `clang` inlines `neon_log1p_2d` directly into the Hessian loop.
+2. **Matched Performance Parity vs NEON-C (Both Workloads):** Once both ARM64 and strict-IEEE-754 NEON-C (`-O3 -mcpu=native`, zero `-ffast-math`) share identical 3-regime `|s|` fast-path dispatch, normal-domain Even-Odd Split Horner `log1p`, 4-wide loops, branchless binary search/heapsort, and aligned timer boundaries, Raw ARM64+NEON and NEON-C finish in a **statistical tie (`0.993x` median: `142.35 ms` vs `141.37 ms`; means `140.84` vs `140.98 ms`)** on the 25,412-fit Ken French rolling workload. On the smaller Danish Fire static workload (`1.141 ms` ARM64 vs `1.112 ms` NEON-C), `clang` retains a **1.03x** edge because runtime is dominated by the 40-step Profile-Likelihood CI bisection inside `_gpd_eval_ll_grad_hess`, where `clang` inlines `neon_log1p_2d` directly into the Hessian loop.
 3. **Threshold Selection Bias, Fixed-$\hat{p}_u$ Profile CIs & Asymptotic Regularity ($\xi \le -0.5$, $\xi \ge 1$):** POT estimates carry an unavoidable bias–variance tradeoff in threshold $u$ (visualized across 50 thresholds `P80`–`P98` in Panel A). Regular MLE asymptotic normality requires $\xi > -0.5$ (Smith 1985), Profile-Likelihood CIs hold $\hat{p}_u$ fixed, quantiles $\alpha \le 1 - \hat{p}_u$ emit `NaN` (no body extrapolation), and Expected Shortfall is infinite whenever $\xi \ge 1$ (`+Inf` ES and `NaN` `se_es`).
 4. **Platform, Bounds, TOCTOU-Safe Output & Deterministic Exit Codes:** `dist/evt_arm64` targets Apple Silicon macOS (Mach-O + direct XNU `svc #0x80` syscalls; C baselines include portable `#if defined(__aarch64__)` guards). All three native binaries open the output file WITHOUT `O_TRUNC` (`O_WRONLY | O_CREAT`), `fstat` the open descriptor (failing closed on error), verify `(st_dev, st_ino)` does not alias the open input, and only then `ftruncate(fd, 0)` on regular files. Problem bounds are capped at `20 <= n_obs <= 100,000`, `n_thresh <= 64`, `roll_win >= 20`, `decluster_run <= 100`. Deterministic exit codes across all three binaries: `1` (bad argc), `2` (I/O or `<128 B` file), `3` (bad magic/version/flags/bounds/size/NaN/`±Inf`/invalid parameter), `4` (output open/fstat failure or `(st_dev, st_ino)` input==output aliasing before any truncation), `5` (truncate/write error), `6` (allocation failure), `11` (`<5` exceedances or zero max exceedance), and `12` (solver non-convergence $\|\nabla_{(\xi,\ln\beta)}\ell\|_2 > 10^{-6}$ or non-finite rolling Gaussian forecast overflow).
 
@@ -194,12 +196,24 @@ python3 scripts/plot_benchmark.py
 
 ## Pure ARM64+NEON vs. Rust / C (LLVM): Does It Make Sense Here?
 
-> **Empirical Verdict (evt-silicon):** **No for general production (`1.02×`, statistical tie vs matched NEON-C / LLVM) — Rust / C with explicit NEON intrinsics is the pragmatic choice.** Virtual tie (+1.9%, 150.4 vs 153.2 ms) vs matched NEON-C; the staggering 463× speedup over SciPy comes from Grimshaw 1D profiling + NEON log1p/div, which Rust/C gets at 98% parity. Virtually all of the speedup over scalar C (`1.65×`) and high-level runtimes comes from algorithmic design and 128-bit NEON vectorization — both equally achievable in Rust (`std::arch::aarch64`) or C (`<arm_neon.h>`) with cross-platform portability and compile-time safety. Raw ARM64+NEON's distinct value here is the `33,142 B` zero-libc Mach-O footprint and direct instruction-level auditability.
+> **Empirical Verdict (evt-silicon):** **No for general production (`0.993×`, exact statistical tie vs symmetrically matched strict-IEEE-754 NEON-C / LLVM) — Rust / C with explicit NEON intrinsics is the pragmatic choice.** Virtual tie (`142.35 ms` vs `141.37 ms` median; `140.84` vs `140.98 ms` mean on Apple M5 Max) vs matched NEON-C; the staggering 450× speedup over SciPy comes from Grimshaw 1D profiling + NEON `log1p`/div, which Rust/C captures at 100% parity. Virtually all of the speedup over scalar C (`1.74×`) and high-level runtimes comes from algorithmic design and 128-bit NEON vectorization — both equally achievable in Rust (`std::arch::aarch64`) or C (`<arm_neon.h>`) with cross-platform portability and compile-time safety. Raw ARM64+NEON's distinct value here is the `33,142 B` zero-libc Mach-O footprint and direct instruction-level auditability.
 
 | Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
 | :--- | :--- | :--- | :--- | :--- |
-| **Primary Workload** (`Ken French 100-Yr Rolling EVT (25,412 GPD fits + backtests)`) | **`150.40 ms`** (`1.00×`) | `153.21 ms` (**`1.02×`**) | `248.64 ms` (`1.65×`) | 69,594.9 ms (`462.7×` vs SciPy genpareto.fit) |
-| **Binary Footprint & Imports** | **`33,142 B`**, `588` NEON/Q ops, **`0` libc/libm imports** | `51,512 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
+| **Primary Workload** (`Ken French 100-Yr Rolling EVT (25,412 GPD fits + backtests)`) | `142.35 ms` (`1.000×`) | **`141.37 ms`** (**`0.993×`**, tie) | `247.90 ms` (`1.74×`) | 64,000.2 ms (`449.6×` vs SciPy genpareto.fit) |
+| **Binary Footprint & Imports** | **`33,142 B`**, `642` NEON/Q ops (`392` `.2d`), **`0` libc/libm imports** | `51,512 B` (`clang`/LLVM; same backend as `rustc`) | `51,336 B` (`libm`) | Runtime + packages (`100+ MiB`) |
 | **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
+
+### Complete 66/66 Apple M5 Max Census Receipt (Dec 25, 2026)
+
+| Field | Measured Value (Apple M5 Max, `clang-21 -O3 -mcpu=native`, Strict IEEE-754) |
+| :--- | :--- |
+| **`arm64_ms`** | `142.35 ms` (15-rep interleaved median; mean `140.84 ms`, min `137.84 ms`, `CNTVCT_EL0`) |
+| **`fair_c_ms`** | `141.37 ms` (15-rep interleaved median; mean `140.98 ms`, min `138.04 ms`, `CNTVCT_EL0`) |
+| **`live_ratio`** (`fair_c_ms / arm64_ms`) | **`0.993x`** (`0.9931x`, exact statistical tie within 0.7% median / 0.1% mean) |
+| **`prior_ratio`** (Apple M5) | `1.019x` (`1.02x`: `153.21 ms / 150.40 ms`) |
+| **`handicap_fixed`** | Symmetric: ARM64 branchless `csel`/`csinc`/`fcsel` binary search & heapsort, `movi.2d #0`, 1-branch hot loops, leaf Even-Odd Split Horner `_log1p_2d`; NEON-C `restrict`, `neon_ln_normal_2d` (eliminating dead subnormal check & 4-vector stack spills), matched Even-Odd Split Horner & 4-wide loops |
+| **`c_ffast_math_check`** | PASS — zero `-ffast-math` / `-Ofast`; strict IEEE-754 FP64 (`clang -O3 -mcpu=native -Wall -Wextra -Werror`) |
+| **`verdict`** | **STATISTICAL TIE (`0.993x`, Class-A FP64 parity `2.64e-14`, ULP `2/3/2`)** — Rust/C with NEON intrinsics matches raw ARM64 machine code on Apple M5 Max |
 
 *Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.
